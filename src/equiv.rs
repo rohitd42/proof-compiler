@@ -13,8 +13,6 @@ use z3::{Model, Params, SatResult, Solver};
 
 /// Second loop bound to try, in case it covers every input.
 const DEEP_UNWIND: u32 = 65;
-/// Time to find out whether the deeper bound covers every input.
-const COVERAGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pairs of accesses compared when enforcing non-overlap promises.
 const MAX_PAIRS: usize = 40_000;
 
@@ -328,7 +326,7 @@ impl<'a> Query<'a> {
     }
 
     fn covers_everything(&self, opts: &Options) -> bool {
-        let deadline = Instant::now() + opts.timeout.min(COVERAGE_TIMEOUT);
+        let deadline = Instant::now() + opts.timeout;
         let bound = or(&self.out[0].bound, &self.out[1].bound);
         self.ask(deadline, &[&self.pre, &bound]).0 == SatResult::Unsat
     }
