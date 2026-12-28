@@ -1,0 +1,13 @@
+[package]
+name = "proof-compiler"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+libc = "0.2.192"
+serde = { version = "1.0.230", features = ["derive"] }
+tempfile = "3.27.0"
+toml = "1.2.3"
+z3 = "0.25.2"
