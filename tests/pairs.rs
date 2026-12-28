@@ -10,11 +10,11 @@ fn run(name: &str, opt: &str, opts: &Options) -> BTreeMap<String, Report> {
 }
 
 /// Loops whose length depends on an unlimited input can only be bounded.
-const BOUNDED: [&str; 4] = ["sum", "find", "fill", "factorial"];
+const BOUNDED: [&str; 5] = ["sum", "find", "fill", "factorial", "same_bytes"];
 
 fn equal_at(opt: &str) {
     let reports = run("equal", opt, &options());
-    assert_eq!(reports.len(), 24);
+    assert_eq!(reports.len(), 25);
     for (name, r) in reports {
         match r.verdict {
             Verdict::Proved => assert!(!BOUNDED.contains(&name.as_str()), "{name} cannot be fully proven"),

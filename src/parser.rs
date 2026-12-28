@@ -333,9 +333,9 @@ impl<'a> Cursor<'a> {
                 "poison" => Value::Poison,
                 "zeroinitializer" => Value::Zero,
                 w if self.is_p('(') || w == "getelementptr" || is_const_flag_op(w) => {
-                    match self.const_expr(w) {
-                        Ok(op) => Value::Expr(Box::new(op)),
-                        Err(e) => return Err(e),
+                    {
+                        let op = self.const_expr(w)?;
+                        Value::Expr(Box::new(op))
                     }
                 }
                 w => Value::Unsupported(format!("constant {w}")),

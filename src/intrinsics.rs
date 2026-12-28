@@ -73,13 +73,11 @@ impl Exec<'_> {
                 return Ok(Some(None));
             }
             "lifetime.start" | "lifetime.end" => {
-                if let Some(Val::Ptr(p)) = args.last() {
-                    if let [Target { base: Base::Object(id), .. }] = p.targets.as_slice() {
-                        if let Some(o) = st.objects.get_mut(id) {
+                if let Some(Val::Ptr(p)) = args.last()
+                    && let [Target { base: Base::Object(id), .. }] = p.targets.as_slice()
+                        && let Some(o) = st.objects.get_mut(id) {
                             *o = std::rc::Rc::new(vec![Cell::undef(); o.len()]);
                         }
-                    }
-                }
                 return Ok(Some(None));
             }
             "assume" => {

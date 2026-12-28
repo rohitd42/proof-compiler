@@ -33,8 +33,8 @@
 
 **Produces:** `parser::parse_module(&str) -> Result<ir::Module, String>`; `ir::Module::{types, globals, functions, size_of, align_of, field_offset}`; an instruction that cannot be read becomes `Inst::Unsupported(reason)`.
 
-- [ ] Tests: implicit entry-block numbering, flags, phi, multi-line switch, GEP constant expressions, attribute groups, metadata ranges, and an unknown instruction leaving its neighbours intact.
-- [ ] Implement, run `cargo test --lib`, commit.
+- [x] Tests: implicit entry-block numbering, flags, phi, multi-line switch, GEP constant expressions, attribute groups, metadata ranges, and an unknown instruction leaving its neighbours intact.
+- [x] Implement, run `cargo test --lib`, commit.
 
 ### Task 2: Symbolic executor
 
@@ -42,8 +42,8 @@
 
 **Consumes:** `ir::Module`. **Produces:** `exec::run(&Module, &Function, &Inputs, &Options) -> Outcome`, where `Outcome` holds mutually exclusive conditions for return, abort, undefined, bound exceeded and gave up, plus the merged return value and memory.
 
-- [ ] Tests: weak topological order of nested loops; liveness.
-- [ ] Implement; commit.
+- [x] Tests: weak topological order of nested loops; liveness.
+- [x] Implement; commit.
 
 ### Task 3: Equivalence queries and verdicts
 
@@ -51,25 +51,25 @@
 
 **Produces:** `equiv::check(&Side, &Side, &Options) -> Report`, `Report.verdict: Verdict::{Proved, ProvedUpTo(u32), Different(Counterexample), Unknown(String)}`.
 
-- [ ] Tests: known-equal pairs, known-different pairs, vacuous bound, signature mismatch.
-- [ ] Implement; commit.
+- [x] Tests: known-equal pairs, known-different pairs, vacuous bound, signature mismatch.
+- [x] Implement; commit.
 
 ### Task 4: Languages, native replay, CLI
 
 **Files:** `languages.toml`, `src/languages.rs`, `src/replay.rs`, `src/main.rs`; test `tests/cli.rs`.
 
-- [ ] Tests: exit code per verdict, custom language from a config file, missing function lists names, compile error is shown.
-- [ ] Implement; commit.
+- [x] Tests: exit code per verdict, custom language from a config file, missing function lists names, compile error is shown.
+- [x] Implement; commit.
 
 ### Task 5: Trust tests and proof reuse
 
 **Files:** `tests/semantics.rs`, `tests/mutants.rs`, `src/equiv.rs`.
 
-- [ ] Compare the executor against native execution for every supported instruction on edge-case and random inputs.
-- [ ] Systematically break one side of equal pairs; no real change may be reported PROVED.
-- [ ] Without `--fn`, check every shared function callees first, reusing proven pure functions as opaque symbols and falling back to inlining if that finds a difference.
-- [ ] Commit.
+- [x] Compare the executor against native execution for every supported instruction on edge-case and random inputs.
+- [x] Systematically break one side of equal pairs; no real change may be reported PROVED.
+- [x] Without `--fn`, check every shared function callees first, reusing proven pure functions as opaque symbols and falling back to inlining if that finds a difference.
+- [x] Commit.
 
 ### Task 6: README, CI, publish
 
-- [ ] README with verified example output, GitHub Actions running the tests, public repo `rohitd42/proof-compiler`, push `main`.
+- [x] README with verified example output, GitHub Actions running the tests, public repo `rohitd42/proof-compiler`, push `main`.

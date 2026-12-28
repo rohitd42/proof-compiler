@@ -181,6 +181,12 @@ impl State {
     }
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct Object {
     pub size: u64,
     pub align: u64,
@@ -472,11 +478,10 @@ impl Exec<'_> {
                 let mut bits: Option<BV> = None;
                 let mut bad = ff();
                 for c in cells {
-                    if noundef {
-                        if let Cell::Byte { undef, .. } = c {
+                    if noundef
+                        && let Cell::Byte { undef, .. } = c {
                             bad = or(&bad, undef);
                         }
-                    }
                     let (v, p) = self.plain_byte(c)?;
                     bad = or(&bad, &p);
                     bits = Some(match bits {

@@ -407,12 +407,11 @@ impl<'m> Exec<'m> {
             let ok = in_range(&b.bv(), r)?;
             v = v.add_poison(&not(&ok));
         }
-        if a.nonnull {
-            if let Val::Ptr(p) = &v {
+        if a.nonnull
+            && let Val::Ptr(p) = &v {
                 let null = eq_ptr(p, &Ptr::null());
                 v = v.add_poison(&null);
             }
-        }
         if a.noundef {
             st.path.push(&not(&v.poison()));
         }
@@ -442,11 +441,10 @@ impl<'m> Exec<'m> {
             if args.len() != f.params.len() {
                 return Err(format!("call to {name} with unexpected arguments"));
             }
-            if let Some(known) = self.proven.get(&f.name) {
-                if let Some(r) = self.reuse(known, f, &args, &mut fr.st) {
+            if let Some(known) = self.proven.get(&f.name)
+                && let Some(r) = self.reuse(known, f, &args, &mut fr.st) {
                     return Ok(Some(r));
                 }
-            }
             let depth = self.calls.iter().filter(|c| **c == f.name).count();
             // Branching recursion grows exponentially unless dead ends are cut.
             if depth > 1 && !feasible(&fr.st.path.cond()) {

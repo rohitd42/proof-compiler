@@ -21,11 +21,10 @@ pub fn not(a: &Bool) -> Bool {
     if let Some(b) = a.as_bool() {
         return Bool::from_bool(!b);
     }
-    if a.is_app() && a.decl().kind() == DeclKind::Not {
-        if let Some(inner) = a.nth_child(0).and_then(|c| c.as_bool()) {
+    if a.is_app() && a.decl().kind() == DeclKind::Not
+        && let Some(inner) = a.nth_child(0).and_then(|c| c.as_bool()) {
             return inner;
         }
-    }
     a.not()
 }
 

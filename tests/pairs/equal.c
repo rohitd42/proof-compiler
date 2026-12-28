@@ -86,3 +86,8 @@ uint8_t crc8(uint8_t c) {
     return c;
 }
 uint8_t gcd(uint8_t a, uint8_t b) { return b ? gcd(b, a % b) : a; }
+bool same_bytes(const uint8_t *p, const uint8_t *q, size_t n) {
+    uint8_t d = 0;
+    for (size_t i = 0; i < n; i++) d |= p[i] ^ q[i];
+    return d == 0;
+}

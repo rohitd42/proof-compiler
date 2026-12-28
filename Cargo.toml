@@ -2,6 +2,9 @@
 name = "proof-compiler"
 version = "0.1.0"
 edition = "2024"
+description = "Proves that functions compiled from different languages behave the same"
+repository = "https://github.com/rohitd42/proof-compiler"
+autoexamples = false
 
 [dependencies]
 anyhow = "1.0.105"
@@ -11,3 +14,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 toml = "1.2.3"
 z3 = "0.25.2"
+
+[features]
+# Download a prebuilt Z3 instead of linking the system's libz3.
+download-z3 = ["z3/gh-release"]

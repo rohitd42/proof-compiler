@@ -85,3 +85,8 @@ pub extern "C" fn gcd(mut a: u8, mut b: u8) -> u8 {
     while b != 0 { (a, b) = (b, a % b); }
     a
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn same_bytes(p: *const u8, q: *const u8, n: usize) -> bool {
+    std::slice::from_raw_parts(p, n) == std::slice::from_raw_parts(q, n)
+}

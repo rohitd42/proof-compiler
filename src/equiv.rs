@@ -436,7 +436,7 @@ impl<'a> Query<'a> {
                 Val::Int(b, _) if b.width() > 8 => {
                     let v = b.bv();
                     let c = |n: i64| constant(&n.to_string(), b.width()).unwrap();
-                    small = and(&small, &and(&v.bvsge(&c(-100)), &v.bvsle(&c(100))));
+                    small = and(&small, &and(&v.bvsge(c(-100)), &v.bvsle(c(100))));
                 }
                 Val::Ptr(p) => tidy = and(&tidy, &eq(&p.targets[0].off, &u64c(0x100000 * (i as u64 + 1)))),
                 _ => {}
@@ -593,12 +593,11 @@ impl<'a> Query<'a> {
     fn pointee(&self, param: usize, m: &Model, bytes: &BTreeMap<u64, u8>) -> String {
         let mut seen: BTreeMap<u64, u64> = BTreeMap::new();
         for acc in self.out.iter().flat_map(|o| &o.accesses).filter(|a| a.param == Some(param)) {
-            if m.eval(&acc.cond, true).is_some_and(|c| is_true(&c)) {
-                if let Some(at) = m.eval(&acc.addr, true).and_then(|a| a.as_u64()) {
+            if m.eval(&acc.cond, true).is_some_and(|c| is_true(&c))
+                && let Some(at) = m.eval(&acc.addr, true).and_then(|a| a.as_u64()) {
                     let n = seen.entry(at).or_insert(acc.size);
                     *n = (*n).max(acc.size);
                 }
-            }
         }
         if seen.is_empty() {
             return String::new();

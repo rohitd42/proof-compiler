@@ -46,7 +46,7 @@ fn compare(p: &Program, unwind: u32, inputs: usize, seed: u64) -> Tally {
                     let side = Side { label: "x", module: &p.module, function: name, library: Some(&library) };
                     let model = Predictor::new(side, unwind).unwrap_or_else(|e| panic!("{name}: {e}"));
                     assert!(model.gave_up().is_empty(), "{name}: {:?}", model.gave_up());
-                    let mut rnd = Random(seed ^ name.bytes().fold(7, |h, b| h * 31 + u64::from(b)));
+                    let mut rnd = Random(seed ^ name.bytes().fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(b.into())));
                     let (mut shown, mut calls, mut predictions) = (vec![], vec![], vec![]);
                     let mut t = Tally::default();
                     for _ in 0..inputs {
