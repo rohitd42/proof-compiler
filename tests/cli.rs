@@ -156,3 +156,20 @@ fn reused_proofs_do_not_cause_false_differences() {
     let (code, out) = d.check(&["a.c", "b.c", "--opt-level", "0"]);
     assert_eq!(code, 0, "{out}");
 }
+
+#[test]
+fn recursion_is_handled() {
+    let c = "unsigned f(unsigned char n) { n &= 15; return n ? f(n - 1) * 3 + n : 1; }";
+    let d = Dir::new(&[("a.c", c), ("b.c", &c.replace("f(n - 1) * 3 + n", "n + 3 * f(n - 1)"))]);
+    let (code, out) = d.check(&["a.c", "b.c", "--opt-level", "0"]);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn the_time_limit_covers_every_phase() {
+    let c = "unsigned f(unsigned n) { return n ? f(n - 1) * 3 + f(n / 2) : 1; }";
+    let d = Dir::new(&[("a.c", c), ("b.c", &c.replace("3 +", "5 +"))]);
+    let begun = std::time::Instant::now();
+    d.check(&["a.c", "b.c", "--opt-level", "0", "--unwind", "300", "--timeout", "2"]);
+    assert!(begun.elapsed().as_secs() < 15, "{:?}", begun.elapsed());
+}

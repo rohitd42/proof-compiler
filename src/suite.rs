@@ -6,6 +6,8 @@ use crate::exec::Known;
 use crate::ir::{Module, Op, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+const STACK_BYTES: usize = 256 << 20;
+
 /// A function under its name on each side.
 pub type Pair = (String, String);
 
@@ -82,7 +84,9 @@ pub fn check_all(a: Side, b: Side, pairs: &[Pair], opts: &Options) -> Vec<Report
             for _ in 0..workers {
                 s.spawn(|| {
                     while let Some(&i) = round.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                        let r = check_one(Side { function: &pairs[i].0, ..a }, Side { function: &pairs[i].1, ..b }, &proven, opts);
+                        let r = isolated(|| {
+                            check_one(Side { function: &pairs[i].0, ..a }, Side { function: &pairs[i].1, ..b }, &proven, opts)
+                        });
                         done.lock().unwrap().push((i, r));
                     }
                 });
@@ -99,6 +103,17 @@ pub fn check_all(a: Side, b: Side, pairs: &[Pair], opts: &Options) -> Vec<Report
         }
     }
     reports.into_iter().map(Option::unwrap).collect()
+}
+
+/// Runs a check on a thread of its own. Z3 keeps one context per thread, and what
+/// a context has already seen affects how fast it answers; sharing one would make
+/// a function's result depend on the others in the file. The large stack is for
+/// deeply recursive functions.
+fn isolated<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|s| {
+        let t = std::thread::Builder::new().stack_size(STACK_BYTES).spawn_scoped(s, f).expect("starting a thread");
+        t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
 }
 
 fn check_one(a: Side, b: Side, proven: &Proven, opts: &Options) -> Report {

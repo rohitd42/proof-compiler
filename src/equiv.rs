@@ -111,7 +111,7 @@ pub fn signature(m: &Module, f: &Function) -> String {
 
 /// With `all_or_nothing`, stops early unless the bound covers every input.
 fn check_bounded(a: Side, b: Side, proven: &Proven, opts: &Options, unwind: u32, all_or_nothing: bool) -> Report {
-    match Query::new(a, b, proven, unwind) {
+    match Query::new(a, b, proven, unwind, Instant::now() + opts.timeout) {
         Ok(q) if all_or_nothing && !q.covers_everything(opts) => Report::unknown("some inputs need more iterations"),
         Ok(q) => q.solve(opts, unwind),
         Err(why) => Report::unknown(why),
@@ -251,7 +251,7 @@ fn returns_local(v: &Val) -> bool {
 }
 
 impl<'a> Query<'a> {
-    fn new(a: Side<'a>, b: Side<'a>, proven: &Proven, unwind: u32) -> Res<Query<'a>> {
+    fn new(a: Side<'a>, b: Side<'a>, proven: &Proven, unwind: u32, deadline: Instant) -> Res<Query<'a>> {
         let (fa, fb) = (find(&a)?, find(&b)?);
         let (sa, sb) = (signature(a.module, fa), signature(b.module, fb));
         if sa != sb || fa.vararg || fb.vararg {
@@ -270,7 +270,7 @@ impl<'a> Query<'a> {
         promises(&a, fa, &args, &mut pre, &mut assumptions)?;
         promises(&b, fb, &args, &mut pre, &mut assumptions)?;
         let run = |s: &Side<'a>, f: &'a Function, proven| {
-            let out = exec::run(s.module, f, args.clone(), unwind, proven).map_err(|e| format!("{}: {e}", s.label))?;
+            let out = exec::run(s.module, f, args.clone(), unwind, proven, deadline).map_err(|e| format!("{}: {e}", s.label))?;
             if out.ret.as_ref().and_then(|r| r.1.as_ref()).is_some_and(returns_local) {
                 return Err(format!("{}: returns the address of its own data", s.label));
             }
@@ -726,7 +726,7 @@ pub struct Predictor<'a> {
 
 impl<'a> Predictor<'a> {
     pub fn new(side: Side<'a>, unwind: u32) -> Res<Self> {
-        Ok(Predictor { query: Query::new(side, side, &Proven::default(), unwind)? })
+        Ok(Predictor { query: Query::new(side, side, &Proven::default(), unwind, Instant::now() + Duration::from_secs(60))? })
     }
 
     /// `None` when the inputs break a promise made by the signature.

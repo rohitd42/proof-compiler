@@ -10,6 +10,7 @@ use crate::memory::*;
 use crate::sym::*;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
+use std::time::Instant;
 use z3::ast::{BV, Bool};
 use z3::{FuncDecl, Params, SatResult, Solver, Sort};
 
@@ -62,6 +63,7 @@ pub struct Exec<'m> {
     cfgs: HashMap<String, Rc<Cfg>>,
     calls: Vec<String>,
     blocks_run: usize,
+    deadline: Instant,
 }
 
 type Env = Vec<Option<Val>>;
@@ -85,7 +87,7 @@ enum Next {
     Stop,
 }
 
-pub fn run(m: &Module, f: &Function, args: Vec<Val>, unwind: u32, proven: &HashMap<String, Known>) -> Res<Outcome> {
+pub fn run(m: &Module, f: &Function, args: Vec<Val>, unwind: u32, proven: &HashMap<String, Known>, deadline: Instant) -> Res<Outcome> {
     let mut x = Exec {
         m,
         unwind,
@@ -103,6 +105,7 @@ pub fn run(m: &Module, f: &Function, args: Vec<Val>, unwind: u32, proven: &HashM
         cfgs: HashMap::new(),
         calls: vec![],
         blocks_run: 0,
+        deadline,
     };
     let ret = x.function(f, args, State::new())?;
     Ok(Outcome {
@@ -205,6 +208,9 @@ impl<'m> Exec<'m> {
         self.blocks_run += 1;
         if self.blocks_run > MAX_BLOCKS {
             return Err(format!("function too large to unroll ({MAX_BLOCKS} blocks)"));
+        }
+        if Instant::now() > self.deadline {
+            return Err("out of time while unrolling".into());
         }
         let live = &run.cfg.live_in[b];
         for other in incoming {
