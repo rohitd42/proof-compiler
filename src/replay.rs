@@ -1,0 +1,183 @@
+//! Runs compiled functions natively, to confirm what the solver claims.
+//!
+//! Work happens in a separate helper process (this same program, started with
+//! `RUN_COMMAND`), which forks once per input. A crash or abort there is a result,
+//! not a failure of the checker.
+
+use anyhow::{Context, Result, anyhow, bail};
+use std::ffi::CString;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+pub const RUN_COMMAND: &str = "__run-native";
+const PAGE: u64 = 4096;
+const SECONDS_PER_INPUT: u32 = 2;
+pub const MAX_ARGS: usize = 6;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Input {
+    /// Register contents, already extended the way the callee expects.
+    pub args: Vec<u64>,
+    /// Caller memory to set up, and to read back afterwards.
+    pub memory: Vec<(u64, u8)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Native {
+    Returned { value: u64, memory: Vec<u8> },
+    Aborted,
+    Crashed(i32),
+    TimedOut,
+}
+
+/// Runs `symbol` from a shared library on each input.
+pub fn run(exe: &Path, lib: &Path, symbol: &str, inputs: &[Input]) -> Result<Vec<Native>> {
+    let mut child = Command::new(exe)
+        .args([RUN_COMMAND.as_ref(), lib.as_os_str(), symbol.as_ref()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting the native runner")?;
+    let mut text = String::new();
+    for i in inputs {
+        let args: Vec<_> = i.args.iter().map(u64::to_string).collect();
+        let mem: Vec<_> = i.memory.iter().map(|(a, b)| format!("{a}:{b}")).collect();
+        text += &format!("{} | {}\n", args.join(" "), mem.join(" "));
+    }
+    let mut stdin = child.stdin.take().unwrap();
+    // Written from a thread: the runner answers while it is still being fed.
+    let feeder = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
+    let out = child.wait_with_output()?;
+    let _ = feeder.join();
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let results: Vec<Native> =
+        String::from_utf8(out.stdout)?.lines().map(parse_result).collect::<Option<_>>().ok_or_else(|| anyhow!("garbled runner output"))?;
+    if results.len() != inputs.len() {
+        bail!("native runner answered {} of {} inputs", results.len(), inputs.len());
+    }
+    Ok(results)
+}
+
+fn parse_result(line: &str) -> Option<Native> {
+    let mut w = line.split(' ');
+    Some(match w.next()? {
+        "returned" => Native::Returned {
+            value: w.next()?.parse().ok()?,
+            memory: w.map(|b| b.parse().ok()).collect::<Option<_>>()?,
+        },
+        "aborted" => Native::Aborted,
+        "crashed" => Native::Crashed(w.next()?.parse().ok()?),
+        "timeout" => Native::TimedOut,
+        _ => return None,
+    })
+}
+
+/// Entry point of the helper process.
+pub fn runner_main(lib: &str, symbol: &str) -> Result<()> {
+    let lib = CString::new(lib)?;
+    let sym = CString::new(symbol)?;
+    // SAFETY: both strings are valid and NUL terminated.
+    let f = unsafe {
+        let h = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW);
+        if h.is_null() {
+            bail!("cannot load the compiled library");
+        }
+        libc::dlsym(h, sym.as_ptr())
+    };
+    if f.is_null() {
+        bail!("{symbol} is not exported by the compiled library");
+    }
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text)?;
+    let mut out = std::io::stdout().lock();
+    for line in text.lines() {
+        let (args, mem) = line.split_once('|').context("bad input line")?;
+        let args = args.split_whitespace().map(str::parse).collect::<Result<Vec<u64>, _>>()?;
+        let memory = mem
+            .split_whitespace()
+            .map(|m| {
+                let (a, b) = m.split_once(':').context("bad memory entry")?;
+                Ok((a.parse()?, b.parse()?))
+            })
+            .collect::<Result<Vec<(u64, u8)>>>()?;
+        writeln!(out, "{}", run_one(f, &Input { args, memory })?)?;
+    }
+    Ok(())
+}
+
+fn run_one(f: *mut libc::c_void, input: &Input) -> Result<String> {
+    if input.args.len() > MAX_ARGS {
+        bail!("too many arguments");
+    }
+    // SAFETY: this process is single threaded, so the child may allocate. The
+    // child only maps fresh pages, calls the function and exits.
+    unsafe {
+        let mut fds = [0; 2];
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            bail!("pipe failed");
+        }
+        let pid = libc::fork();
+        if pid < 0 {
+            bail!("fork failed");
+        }
+        if pid == 0 {
+            libc::close(fds[0]);
+            child(f, input, fds[1]);
+        }
+        libc::close(fds[1]);
+        let mut buf = vec![];
+        let read = std::os::fd::FromRawFd::from_raw_fd(fds[0]);
+        let mut read: std::fs::File = read;
+        read.read_to_end(&mut buf)?;
+        let mut status = 0;
+        libc::waitpid(pid, &mut status, 0);
+        if libc::WIFSIGNALED(status) {
+            return Ok(match libc::WTERMSIG(status) {
+                libc::SIGABRT | libc::SIGILL | libc::SIGTRAP => "aborted".into(),
+                libc::SIGALRM => "timeout".into(),
+                s => format!("crashed {s}"),
+            });
+        }
+        if libc::WEXITSTATUS(status) != 0 || buf.len() != 8 + input.memory.len() {
+            bail!("could not set up memory for the call");
+        }
+        let value = u64::from_le_bytes(buf[..8].try_into().unwrap());
+        let mem: String = buf[8..].iter().map(|b| format!(" {b}")).collect();
+        Ok(format!("returned {value}{mem}"))
+    }
+}
+
+unsafe fn child(f: *mut libc::c_void, input: &Input, out: i32) -> ! {
+    unsafe {
+        libc::alarm(SECONDS_PER_INPUT);
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+        libc::dup2(null, 1);
+        libc::dup2(null, 2);
+        let mut pages: Vec<u64> = input.memory.iter().map(|(a, _)| a / PAGE).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        for p in pages {
+            let at = (p * PAGE) as *mut libc::c_void;
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
+            if libc::mmap(at, PAGE as usize, libc::PROT_READ | libc::PROT_WRITE, flags, -1, 0) != at {
+                libc::_exit(1);
+            }
+        }
+        for &(a, b) in &input.memory {
+            (a as *mut u8).write_volatile(b);
+        }
+        // Unused registers are ignored by the callee under the C convention.
+        type F = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64;
+        let f: F = std::mem::transmute(f);
+        let a = |i: usize| input.args.get(i).copied().unwrap_or(0);
+        let value = f(a(0), a(1), a(2), a(3), a(4), a(5));
+        let mut buf = value.to_le_bytes().to_vec();
+        buf.extend(input.memory.iter().map(|&(a, _)| (a as *const u8).read_volatile()));
+        let n = libc::write(out, buf.as_ptr().cast(), buf.len());
+        libc::_exit(i32::from(n != buf.len() as isize));
+    }
+}
