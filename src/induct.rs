@@ -888,9 +888,9 @@ impl<'t, 'a> Attempt<'t, 'a> {
         }
         let ret = |o: &Outcome| o.ret.as_ref().map_or_else(ff, |r| r.0.clone());
         let mut steps = vec![(ret(a), ret(b)), (a.abort.cond.clone(), b.abort.cond.clone()), (a.diverge.cond.clone(), b.diverge.cond.clone())];
-        for p in 0..self.points.len() {
-            let at = |i: usize| seg.out[i].arrivals.get(&self.cuts[i][p]).map_or_else(ff, |f| f.st.path.cond());
-            steps.push((at(0), at(1)));
+        for (x, y) in self.cuts[0].iter().zip(&self.cuts[1]) {
+            let at = |o: &Outcome, cut: &usize| o.arrivals.get(cut).map_or_else(ff, |f| f.st.path.cond());
+            steps.push((at(a, x), at(b, y)));
         }
         let undef = [0, 1].map(|i| not(&any(steps.iter().map(|s| if i == 0 { &s.0 } else { &s.1 }))));
         let mut same = and(&undef[0], &undef[1]);
