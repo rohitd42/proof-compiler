@@ -154,6 +154,8 @@ fn run_one(f: *mut libc::c_void, input: &Input) -> Result<String> {
 unsafe fn child(f: *mut libc::c_void, input: &Input, out: i32) -> ! {
     unsafe {
         libc::alarm(SECONDS_PER_INPUT);
+        // Crashing is an expected outcome: do not leave core dumps behind.
+        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
         libc::dup2(null, 1);
         libc::dup2(null, 2);

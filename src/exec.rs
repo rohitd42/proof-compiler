@@ -11,13 +11,22 @@ use crate::sym::*;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use z3::ast::{BV, Bool};
-use z3::{FuncDecl, Sort};
+use z3::{FuncDecl, Params, SatResult, Solver, Sort};
 
 /// `Err` says what could not be modelled; it ends the current path.
 pub type Res<T> = Result<T, String>;
 
 /// Limit on executed blocks, so nested loops cannot unroll without end.
 const MAX_BLOCKS: usize = 30_000;
+
+/// A function already proven equal on both sides.
+#[derive(Clone, Debug)]
+pub struct Known {
+    /// Name shared by both sides.
+    pub common: String,
+    /// Never panics and is never undefined.
+    pub total: bool,
+}
 
 pub struct Outcome {
     /// Condition, return value and final state of a normal return.
@@ -39,8 +48,7 @@ pub struct Outcome {
 pub struct Exec<'m> {
     pub m: &'m Module,
     pub unwind: u32,
-    /// Functions already proven equal, mapped to a name common to both sides.
-    pub proven: &'m HashMap<String, String>,
+    pub proven: &'m HashMap<String, Known>,
     pub objects: Vec<Object>,
     pub axioms: Vec<Bool>,
     pub accesses: Vec<Access>,
@@ -77,7 +85,7 @@ enum Next {
     Stop,
 }
 
-pub fn run(m: &Module, f: &Function, args: Vec<Val>, unwind: u32, proven: &HashMap<String, String>) -> Res<Outcome> {
+pub fn run(m: &Module, f: &Function, args: Vec<Val>, unwind: u32, proven: &HashMap<String, Known>) -> Res<Outcome> {
     let mut x = Exec {
         m,
         unwind,
@@ -434,12 +442,17 @@ impl<'m> Exec<'m> {
             if args.len() != f.params.len() {
                 return Err(format!("call to {name} with unexpected arguments"));
             }
-            if let Some(common) = self.proven.get(&f.name) {
-                if let Some(r) = self.reuse(common, f, &args, &mut fr.st) {
+            if let Some(known) = self.proven.get(&f.name) {
+                if let Some(r) = self.reuse(known, f, &args, &mut fr.st) {
                     return Ok(Some(r));
                 }
             }
-            if self.calls.iter().filter(|c| **c == f.name).count() > self.unwind as usize {
+            let depth = self.calls.iter().filter(|c| **c == f.name).count();
+            // Branching recursion grows exponentially unless dead ends are cut.
+            if depth > 1 && !feasible(&fr.st.path.cond()) {
+                return Ok(None);
+            }
+            if depth > self.unwind as usize {
                 self.bounds = or(&self.bounds, &fr.st.path.cond());
                 return Ok(None);
             }
@@ -465,7 +478,8 @@ impl<'m> Exec<'m> {
 
     /// Stands in for a function proven equal on both sides: the same unknown
     /// result for the same arguments.
-    fn reuse(&mut self, common: &str, f: &Function, args: &[Val], st: &mut State) -> Option<Option<Val>> {
+    fn reuse(&mut self, known: &Known, f: &Function, args: &[Val], st: &mut State) -> Option<Option<Val>> {
+        let common = &known.common;
         let mut bits = vec![];
         for a in args {
             match a {
@@ -487,7 +501,10 @@ impl<'m> Exec<'m> {
             }
             _ => return None,
         };
-        self.reused.insert(common.to_string());
+        self.reused.insert(common.clone());
+        if known.total {
+            return Some(ret);
+        }
         let (aborts, defined) = (flag("aborts"), flag("defined"));
         st.path.push(&defined);
         self.aborts = or(&self.aborts, &and(&st.path.cond(), &aborts));
@@ -785,6 +802,16 @@ impl<'m> Exec<'m> {
         }
         Ok(Val::ptr(Ptr { targets, poison: or(&p.poison, &bad) }))
     }
+}
+
+/// Quick check whether a path can be taken at all; `true` when unsure.
+fn feasible(path: &Bool) -> bool {
+    let s = Solver::new();
+    let mut p = Params::new();
+    p.set_u32("timeout", 250);
+    let _ = s.set_params(&p);
+    s.assert(path);
+    s.check() != SatResult::Unsat
 }
 
 pub fn eq_ptr(a: &Ptr, b: &Ptr) -> Bool {

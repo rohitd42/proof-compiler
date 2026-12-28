@@ -2,6 +2,7 @@
 //! be reused inside its callers.
 
 use crate::equiv::{Options, Proven, Report, Side, Verdict, check};
+use crate::exec::Known;
 use crate::ir::{Module, Op, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,11 +89,11 @@ pub fn check_all(a: Side, b: Side, pairs: &[Pair], opts: &Options) -> Vec<Report
             }
         });
         for (i, r) in done.into_inner().unwrap() {
-            if r.reusable {
+            if let Some(total) = r.reusable {
                 let (x, y) = &pairs[i];
-                let common = format!("{x}={y}");
-                proven.a.insert(a.module.function(x).unwrap().name.clone(), common.clone());
-                proven.b.insert(b.module.function(y).unwrap().name.clone(), common);
+                let known = Known { common: format!("{x}={y}"), total };
+                proven.a.insert(a.module.function(x).unwrap().name.clone(), known.clone());
+                proven.b.insert(b.module.function(y).unwrap().name.clone(), known);
             }
             reports[i] = Some(r);
         }

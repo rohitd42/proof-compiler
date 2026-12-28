@@ -118,8 +118,12 @@ impl<'a> Cursor<'a> {
             t => Err(format!("expected a number, found {t:?}")),
         }
     }
-    /// Skips a bracketed group if one starts here.
+    /// Skips a parenthesised group if one starts here. Other brackets are left
+    /// alone, since after a modifier word they begin a type.
     fn skip_group(&mut self) {
+        if !self.is_p('(') {
+            return;
+        }
         let mut depth = 0;
         while let Some(t) = self.peek() {
             match t {
@@ -931,6 +935,13 @@ mod tests {
         let Op::Bin(BinOp::Add, fl, _, _, b) = &f.blocks[0].insts[0].op else { panic!() };
         assert!(fl.nuw && fl.nsw);
         assert_eq!(*b, Value::Int("-2".into()));
+    }
+
+    #[test]
+    fn struct_return_type_after_linkage() {
+        let f = func("define internal { i32, i32 } @f(i32 %x) unnamed_addr #0 {\nstart:\n  ret { i32, i32 } poison\n}\n");
+        assert_eq!(f.params.len(), 1);
+        assert!(f.internal && matches!(f.ret, Type::Struct { .. }));
     }
 
     #[test]

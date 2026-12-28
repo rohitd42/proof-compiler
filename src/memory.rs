@@ -99,10 +99,17 @@ impl Cell {
                 };
             }
         }
-        // Uninitialised on one side: keep the value, poisoned where it was not set.
+        // A pointer that is uninitialised on one side cannot be split into bytes, so
+        // it is kept whole and poisoned there. Integers must not be: a word read
+        // over a partly uninitialised struct is still defined.
+        let pointer = |v: &Val| matches!(v, Val::Ptr(_));
         match (a, b) {
-            (Cell::Part(v, i, n), u) if u.is_undef() => return Cell::Part(Rc::new(v.add_poison(&not(c))), *i, *n),
-            (u, Cell::Part(v, i, n)) if u.is_undef() => return Cell::Part(Rc::new(v.add_poison(c)), *i, *n),
+            (Cell::Part(v, i, n), u) if pointer(v) && u.is_undef() => {
+                return Cell::Part(Rc::new(v.add_poison(&not(c))), *i, *n);
+            }
+            (u, Cell::Part(v, i, n)) if pointer(v) && u.is_undef() => {
+                return Cell::Part(Rc::new(v.add_poison(c)), *i, *n);
+            }
             _ => {}
         }
         match (a.clone().split(), b.clone().split()) {

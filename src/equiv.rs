@@ -1,6 +1,6 @@
 //! Decides whether two functions behave the same.
 
-use crate::exec::{self, Outcome, Res, in_range};
+use crate::exec::{self, Known, Outcome, Res, in_range};
 use crate::ir::*;
 use crate::memory::{aligned, valid_range};
 use crate::replay::{self, Input, Native};
@@ -13,7 +13,8 @@ use z3::{Model, Params, SatResult, Solver};
 
 /// Second loop bound to try, in case it covers every input.
 const DEEP_UNWIND: u32 = 65;
-const DEEP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Time to find out whether the deeper bound covers every input.
+const COVERAGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pairs of accesses compared when enforcing non-overlap promises.
 const MAX_PAIRS: usize = 40_000;
 
@@ -73,33 +74,32 @@ pub struct Report {
     pub assumptions: Vec<String>,
     /// Proven functions relied upon instead of being examined again.
     pub reused: BTreeSet<String>,
-    /// Neither function touches memory or makes a choice, so callers may reuse
-    /// the proof.
-    pub reusable: bool,
+    /// Set when callers may rely on this proof instead of looking inside: neither
+    /// function touches memory or makes a choice. Holds whether they are total.
+    pub reusable: Option<bool>,
 }
 
 impl Report {
     fn unknown(why: impl Into<String>) -> Report {
-        Report { verdict: Verdict::Unknown(why.into()), assumptions: vec![], reused: BTreeSet::new(), reusable: false }
+        Report { verdict: Verdict::Unknown(why.into()), assumptions: vec![], reused: BTreeSet::new(), reusable: None }
     }
 }
 
-/// Functions proven equal so far: each side's name for one, to a shared name.
+/// Functions proven equal so far, by each side's own name for them.
 #[derive(Clone, Default)]
 pub struct Proven {
-    pub a: HashMap<String, String>,
-    pub b: HashMap<String, String>,
+    pub a: HashMap<String, Known>,
+    pub b: HashMap<String, Known>,
 }
 
 pub fn check(a: Side, b: Side, proven: &Proven, opts: &Options) -> Report {
     let first = opts.unwind.unwrap_or(DEFAULT_UNWIND);
-    let report = check_bounded(a, b, proven, opts, first);
+    let report = check_bounded(a, b, proven, opts, first, false);
     if opts.unwind.is_some() || report.verdict != Verdict::ProvedUpTo(first) {
         return report;
     }
     // Loops over a value's bits end within its width; those can be fully proven.
-    let deep = Options { timeout: opts.timeout.min(DEEP_TIMEOUT), ..opts.clone() };
-    let better = check_bounded(a, b, proven, &deep, DEEP_UNWIND);
+    let better = check_bounded(a, b, proven, opts, DEEP_UNWIND, true);
     match better.verdict {
         Verdict::Unknown(_) => report,
         _ => better,
@@ -111,8 +111,10 @@ pub fn signature(m: &Module, f: &Function) -> String {
     format!("({}) -> {}", params.join(", "), m.expand(&f.ret))
 }
 
-fn check_bounded(a: Side, b: Side, proven: &Proven, opts: &Options, unwind: u32) -> Report {
+/// With `all_or_nothing`, stops early unless the bound covers every input.
+fn check_bounded(a: Side, b: Side, proven: &Proven, opts: &Options, unwind: u32, all_or_nothing: bool) -> Report {
     match Query::new(a, b, proven, unwind) {
+        Ok(q) if all_or_nothing && !q.covers_everything(opts) => Report::unknown("some inputs need more iterations"),
         Ok(q) => q.solve(opts, unwind),
         Err(why) => Report::unknown(why),
     }
@@ -325,14 +327,25 @@ impl<'a> Query<'a> {
         (r, m)
     }
 
+    fn covers_everything(&self, opts: &Options) -> bool {
+        let deadline = Instant::now() + opts.timeout.min(COVERAGE_TIMEOUT);
+        let bound = or(&self.out[0].bound, &self.out[1].bound);
+        self.ask(deadline, &[&self.pre, &bound]).0 == SatResult::Unsat
+    }
+
     fn solve(&self, opts: &Options, unwind: u32) -> Report {
         let verdict = self.verdict(opts, unwind).unwrap_or_else(Verdict::Unknown);
-        let complete = verdict == Verdict::Proved;
+        let plain = self.assumptions.is_empty() && !self.touches_memory() && self.out.iter().all(|o| !o.nondet);
+        let reusable = (verdict == Verdict::Proved && !opts.ignore_undefined && plain).then(|| {
+            // Both sides behave the same, so asking about one is enough.
+            let deadline = Instant::now() + opts.timeout;
+            self.ask(deadline, &[&not(&self.kinds(0).ret)]).0 == SatResult::Unsat
+        });
         Report {
             verdict,
             assumptions: self.assumptions.clone(),
             reused: self.out.iter().flat_map(|o| o.reused.iter().cloned()).collect(),
-            reusable: complete && !opts.ignore_undefined && self.assumptions.is_empty() && !self.touches_memory() && self.out.iter().all(|o| !o.nondet),
+            reusable,
         }
     }
 
@@ -478,9 +491,14 @@ impl<'a> Query<'a> {
             Val::Ptr(p) => number(m, &p.targets.iter().skip(1).fold(p.targets[0].off.clone(), |o, t| ite(&t.cond, &t.off, &o))),
             Val::Agg(_) => None,
         });
+        // Joined into words so the formula is walked once per word, not per byte.
         let memory = memory
-            .iter()
-            .map(|(a, _)| m.eval(&st.byte_at(&u64c(*a)), true).and_then(|v| v.as_u64()).unwrap_or(0) as u8)
+            .chunks(8)
+            .flat_map(|chunk| {
+                let word = chunk.iter().map(|(a, _)| st.byte_at(&u64c(*a))).reduce(|low, b| b.concat(&low)).unwrap();
+                let n = number(m, &word).unwrap_or(0) as u64;
+                n.to_le_bytes().into_iter().take(chunk.len())
+            })
             .collect();
         Predicted::Returned { value: bits, memory }
     }
@@ -716,27 +734,29 @@ impl<'a> Predictor<'a> {
 
     /// `None` when the inputs break a promise made by the signature.
     pub fn predict(&self, args: &[u64], memory: &[(u64, u8)]) -> Option<Predicted> {
+        // Only the inputs are given to the solver; the function's formulas are
+        // then evaluated under the resulting assignment, which is far cheaper.
         let q = &self.query;
-        let mut fixed = q.pre.clone();
+        let s = Solver::new();
         for (a, &v) in q.args.iter().zip(args) {
             let bits = match a {
                 Val::Int(b, _) => b.bv(),
                 Val::Ptr(p) => p.targets[0].off.clone(),
                 Val::Agg(_) => return None,
             };
-            fixed = and(&fixed, &eq(&bits, &trunc(&u64c(v), bits.get_size())));
+            s.assert(eq(&bits, &trunc(&u64c(v), bits.get_size())));
         }
         let start = crate::memory::State::new();
         for &(a, v) in memory {
-            fixed = and(&fixed, &eq(&start.byte_at(&u64c(a)), &BV::from_u64(v.into(), 8)));
-            fixed = and(&fixed, &crate::memory::valid_byte().apply(&[&u64c(a)]).as_bool().unwrap());
+            s.assert(eq(&start.byte_at(&u64c(a)), &BV::from_u64(v.into(), 8)));
+            s.assert(crate::memory::valid_byte().apply(&[&u64c(a)]).as_bool().unwrap());
         }
-        let (_, m) = q.ask(Instant::now() + Duration::from_secs(20), &[&fixed]);
-        Some(q.predict(0, &m?, memory))
-    }
-
-    pub fn may_guess(&self) -> bool {
-        self.query.out[0].nondet
+        s.check();
+        let m = s.get_model()?;
+        if !is_true(&m.eval(&q.pre, true)?) {
+            return None;
+        }
+        Some(q.predict(0, &m, memory))
     }
 
     pub fn gave_up(&self) -> Vec<&str> {
