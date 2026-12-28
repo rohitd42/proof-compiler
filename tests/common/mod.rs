@@ -59,6 +59,17 @@ impl Random {
     pub fn below(&mut self, n: u64) -> u64 {
         (self.next() >> 16) % n
     }
+    /// Bits of a floating-point number, often a special one.
+    pub fn float(&mut self, width: u32) -> u64 {
+        let special = [0.0, -0.0, 1.0, -1.0, 0.5, 1.5, 2.5, -2.5, 0.1, 3.0e9, -3.0e9, 255.5, 1e-40, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        let bits = |v: f64| if width == 32 { (v as f32).to_bits().into() } else { v.to_bits() };
+        match self.below(8) {
+            0..4 => bits(special[self.below(special.len() as u64) as usize]),
+            4 | 5 => bits(self.below(2000) as f64 / 8.0 - 100.0),
+            _ if width == 32 => self.next() & 0xffff_ffff,
+            _ => self.next(),
+        }
+    }
     /// Mixes boundary values with random ones; bugs live at the boundaries.
     pub fn interesting(&mut self, width: u32) -> u64 {
         let mask = if width >= 64 { u64::MAX } else { (1 << width) - 1 };

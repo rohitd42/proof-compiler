@@ -48,21 +48,46 @@ fn different_exits_1_with_inputs() {
 #[test]
 fn unsupported_exits_2_with_reason() {
     let d = Dir::new(&[
-        ("a.c", "int printf(const char *, ...); int f(int x) { printf(\"%d\", x); return x; }"),
-        ("b.c", "int f(int x) { return x; }"),
+        ("a.c", "int f(int (*g)(int), int x) { return g(x); }"),
+        ("b.c", "int f(int (*g)(int), int x) { return g(x) + 0; }"),
     ]);
     let (code, out) = d.check(&["a.c", "b.c"]);
     assert_eq!(code, 2, "{out}");
-    assert!(out.contains("printf"), "{out}");
+    assert!(out.contains("function pointer") || out.contains("indirect"), "{out}");
+}
+
+#[test]
+fn output_is_part_of_the_answer() {
+    let c = "int printf(const char *, ...); int f(int x) { printf(\"%d\", x); return x; }";
+    let d = Dir::new(&[("a.c", c), ("same.c", c)]);
+    let (code, out) = d.check(&["a.c", "same.c"]);
+    assert_eq!(code, 0, "{out}");
+    let puts = "int puts(const char *); int f(int x) { puts(\"hi\"); return x; }";
+    let d = Dir::new(&[("a.c", puts), ("silent.c", "int f(int x) { return x; }")]);
+    let (code, out) = d.check(&["a.c", "silent.c"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("not confirmed by running"), "{out}");
+}
+
+#[test]
+fn loops_are_proven_by_induction() {
+    let c = "unsigned f(unsigned n) { unsigned s = 0; for (unsigned i = 0; i < n; i++) s = s * 3 + i; return s; }";
+    let d = Dir::new(&[("a.c", c), ("b.c", &c.replace("i < n", "i != n"))]);
+    let (code, out) = d.check(&["a.c", "b.c"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("by induction"), "{out}");
 }
 
 #[test]
 fn bounded_proof_exits_3() {
-    let c = "unsigned f(unsigned n) { unsigned s = 0; for (unsigned i = 0; i < n; i++) s = s * 3 + i; return s; }";
-    let d = Dir::new(&[("a.c", c), ("b.c", &c.replace("i < n", "i != n"))]);
+    // Only one side has a loop, so there is nothing to do induction over.
+    let d = Dir::new(&[
+        ("a.c", "unsigned f(unsigned n) { unsigned s = 0; while (n) { s ^= n * n; n--; } return s; }"),
+        ("b.c", "unsigned f(unsigned n) { return n == 0 ? 0 : n == 1 ? 1 : n == 2 ? 5 : n == 3 ? 12 : n == 4 ? 28 : n == 5 ? 5 : 0; }"),
+    ]);
     let (code, out) = d.check(&["a.c", "b.c", "--unwind", "4"]);
     assert_eq!(code, 3, "{out}");
-    assert!(out.contains("PROVED UP TO 4"), "{out}");
+    assert!(out.contains("PROVED UP TO 4") && out.contains("no proof for all inputs"), "{out}");
 }
 
 #[test]

@@ -13,7 +13,9 @@ use z3::{FuncDecl, Sort};
 pub const MIN_ADDR: u64 = 0x10000;
 pub const MAX_ADDR: u64 = 1 << 46;
 /// Largest object or copy that is tracked byte by byte.
-const MAX_BYTES: u64 = 1 << 14;
+pub const MAX_BYTES: u64 = 1 << 14;
+/// Heap objects up to this size are tracked byte by byte.
+pub const MAX_CELLS: u64 = 1 << 12;
 
 /// Conditions that all hold on the current path, oldest first.
 #[derive(Clone, Default)]
@@ -27,6 +29,9 @@ impl Path {
     }
     pub fn dead(&self) -> bool {
         self.0.last().is_some_and(is_false)
+    }
+    pub fn conds(&self) -> &[Bool] {
+        &self.0
     }
     pub fn cond(&self) -> Bool {
         match self.0.as_slice() {
@@ -66,7 +71,7 @@ impl Cell {
     fn is_undef(&self) -> bool {
         matches!(self, Cell::Byte { undef, .. } if is_true(undef))
     }
-    fn split(self) -> Cell {
+    pub fn split(self) -> Cell {
         match self {
             Cell::Part(v, k, n) => match &*v {
                 Val::Int(b, p) => {
@@ -123,6 +128,42 @@ impl Cell {
     }
 }
 
+/// What an object holds.
+#[derive(Clone, PartialEq)]
+pub enum Data {
+    Cells(Rc<Vec<Cell>>),
+    /// Used when the size is not a small constant. Bytes without `init` were never
+    /// written.
+    Bytes { data: Array, init: Array },
+}
+
+impl Data {
+    pub fn blank(size: Option<u64>, zeroed: bool) -> Data {
+        match size {
+            Some(n) => {
+                let cell = if zeroed { Cell::Byte { v: BV::from_u64(0, 8), poison: ff(), undef: ff() } } else { Cell::undef() };
+                Data::Cells(Rc::new(vec![cell; n as usize]))
+            }
+            None => Data::Bytes { data: Array::const_array(&Sort::bitvector(64), &BV::from_u64(0, 8)), init: flags(zeroed) },
+        }
+    }
+    pub fn ite(c: &Bool, a: &Data, b: &Data) -> Data {
+        match (a, b) {
+            (Data::Cells(x), Data::Cells(y)) if Rc::ptr_eq(x, y) => a.clone(),
+            (Data::Cells(x), Data::Cells(y)) => Data::Cells(Rc::new(x.iter().zip(y.iter()).map(|(x, y)| Cell::ite(c, x, y)).collect())),
+            (Data::Bytes { data, init }, Data::Bytes { data: d2, init: i2 }) => Data::Bytes { data: ite(c, data, d2), init: ite(c, init, i2) },
+            _ => a.clone(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Content {
+    pub data: Data,
+    /// False once the object has been freed.
+    pub live: Bool,
+}
+
 #[derive(Clone)]
 pub struct State {
     pub path: Path,
@@ -130,11 +171,23 @@ pub struct State {
     pub caller: Array,
     /// Which caller bytes hold poison; absent while none do.
     pub caller_poison: Option<Array>,
-    pub objects: BTreeMap<u32, Rc<Vec<Cell>>>,
+    /// Heap blocks of the caller that were freed; absent while none were.
+    pub freed: Option<Array>,
+    /// Everything done to the outside world so far.
+    pub history: BV,
+    pub objects: BTreeMap<u32, Content>,
 }
 
-fn no_poison() -> Array {
-    Array::const_array(&Sort::bitvector(64), &ff())
+/// Identifies the heap block a caller address belongs to.
+pub fn block_of(addr: &BV) -> BV {
+    uf_bv("heap block", &[addr], 64)
+}
+
+pub fn join_flags(c: &Bool, a: &Option<Array>, b: &Option<Array>) -> Option<Array> {
+    match (a, b) {
+        (None, None) => None,
+        (x, y) => Some(ite(c, &x.clone().unwrap_or_else(|| flags(false)), &y.clone().unwrap_or_else(|| flags(false)))),
+    }
 }
 
 impl State {
@@ -143,41 +196,54 @@ impl State {
             path: Path::default(),
             caller: Array::new_const("memory", &Sort::bitvector(64), &Sort::bitvector(8)),
             caller_poison: None,
+            freed: None,
+            history: BV::new_const("history", 64),
             objects: BTreeMap::new(),
         }
     }
 
     pub fn poison_at(&self, addr: &BV) -> Bool {
-        match &self.caller_poison {
-            None => ff(),
-            Some(a) => a.select(addr).as_bool().unwrap(),
-        }
+        self.caller_poison.as_ref().map_or_else(ff, |a| flag_of(a, addr))
+    }
+
+    pub fn freed_at(&self, addr: &BV) -> Bool {
+        self.freed.as_ref().map_or_else(ff, |f| flag_of(f, &block_of(addr)))
     }
 
     pub fn byte_at(&self, addr: &BV) -> BV {
-        self.caller.select(addr).as_bv().unwrap()
+        byte_of(&self.caller, addr)
+    }
+
+    /// An object's contents now; `None` before it exists.
+    pub fn content(&self, id: u32, objects: &[Object]) -> Option<Content> {
+        self.objects.get(&id).or(objects[id as usize].initial.as_ref()).cloned()
     }
 
     /// Joins two exclusive states; the returned condition selects `b`'s values.
-    pub fn join(a: &State, b: &State) -> (State, Bool) {
+    pub fn join(a: &State, b: &State, known: &[Object]) -> (State, Bool) {
         let (path, c) = Path::join(&a.path, &b.path);
-        let caller_poison = match (&a.caller_poison, &b.caller_poison) {
-            (None, None) => None,
-            (x, y) => Some(ite(&c, &y.clone().unwrap_or_else(no_poison), &x.clone().unwrap_or_else(no_poison))),
-        };
-        let mut objects = a.objects.clone();
-        for (id, cells) in &b.objects {
-            match objects.get_mut(id) {
-                None => {
-                    objects.insert(*id, cells.clone());
-                }
-                Some(mine) if Rc::ptr_eq(mine, cells) => {}
-                Some(mine) => {
-                    *mine = Rc::new(cells.iter().zip(mine.iter()).map(|(y, x)| Cell::ite(&c, y, x)).collect());
-                }
+        let mut objects = BTreeMap::new();
+        for id in a.objects.keys().chain(b.objects.keys()) {
+            if objects.contains_key(id) {
+                continue;
             }
+            let joined = match (a.content(*id, known), b.content(*id, known)) {
+                (Some(x), Some(y)) => Content { data: Data::ite(&c, &y.data, &x.data), live: ite_bool(&c, &y.live, &x.live) },
+                (Some(x), None) => Content { live: and(&not(&c), &x.live), ..x },
+                (None, Some(y)) => Content { live: and(&c, &y.live), ..y },
+                (None, None) => continue,
+            };
+            objects.insert(*id, joined);
         }
-        (State { path, caller: ite(&c, &b.caller, &a.caller), caller_poison, objects }, c)
+        let st = State {
+            path,
+            caller: ite(&c, &b.caller, &a.caller),
+            caller_poison: join_flags(&c, &b.caller_poison, &a.caller_poison),
+            freed: join_flags(&c, &b.freed, &a.freed),
+            history: ite(&c, &b.history, &a.history),
+            objects,
+        };
+        (st, c)
     }
 }
 
@@ -187,12 +253,23 @@ impl Default for State {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Stack,
+    Constant,
+    /// A variable that outlives the call, by its plain name.
+    Global(String),
+    /// The n-th allocation.
+    Heap(u32),
+}
+
 pub struct Object {
-    pub size: u64,
+    pub kind: Kind,
+    pub size: BV,
     pub align: u64,
     pub addr: Option<BV>,
-    /// Contents, when this is a constant global.
-    pub constant: Option<Rc<Vec<Cell>>>,
+    /// Contents before anything is written, for objects that exist from the start.
+    pub initial: Option<Content>,
 }
 
 /// One touch of caller-visible memory.
@@ -226,21 +303,43 @@ pub fn aligned(addr: &BV, align: u64) -> Bool {
     eq(&bv1(addr, |a| a.extract(bits - 1, 0)), &BV::from_u64(0, bits))
 }
 
+/// Whether `n` bytes at `off` lie inside an object.
+pub fn within(off: &BV, n: &BV, size: &BV) -> Bool {
+    let room = bv2(size, n, |a, b| a.bvsub(b));
+    and(&ule(n, size), &ule(off, &room))
+}
+
 impl Exec<'_> {
-    pub fn new_object(&mut self, size: u64, align: u64, constant: Option<Rc<Vec<Cell>>>) -> Res<u32> {
-        if size > MAX_BYTES {
-            return Err(format!("object of {size} bytes"));
+    pub fn new_object(&mut self, kind: Kind, size: BV, align: u64, initial: Option<Content>) -> u32 {
+        let local = matches!(kind, Kind::Stack | Kind::Heap(_));
+        let again = self.replay.get(self.made.len()).copied().filter(|&id| {
+            let o = &self.objects[id as usize];
+            local && std::mem::discriminant(&o.kind) == std::mem::discriminant(&kind) && o.size == size && o.align == align
+        });
+        let id = again.unwrap_or(self.objects.len() as u32);
+        if again.is_none() {
+            self.objects.push(Object { kind, size, align, addr: None, initial });
         }
-        self.objects.push(Object { size, align, addr: None, constant });
-        Ok(self.objects.len() as u32 - 1)
+        if local {
+            self.made.push(id);
+        }
+        id
     }
 
-    /// The numeric address of an object, invented the first time it matters.
+    /// The numeric address of an object, invented the first time it matters. Both
+    /// sides give their n-th allocation, and globals of the same name, one address.
     fn object_addr(&mut self, id: u32) -> BV {
         if let Some(a) = &self.objects[id as usize].addr {
             return a.clone();
         }
-        let a = self.nondet(64);
+        let a = match &self.objects[id as usize].kind {
+            Kind::Global(n) => BV::new_const(format!("address of global {n}"), 64),
+            Kind::Heap(n) => {
+                self.nondet_used = true;
+                BV::new_const(format!("address of allocation {n}"), 64)
+            }
+            _ => self.nondet(64),
+        };
         let o = &mut self.objects[id as usize];
         o.addr = Some(a.clone());
         self.axioms.push(aligned(&a, o.align));
@@ -264,19 +363,26 @@ impl Exec<'_> {
         out.unwrap_or_else(|| u64c(0))
     }
 
+    pub fn is_symbolic(&self, p: &Ptr) -> bool {
+        p.targets.iter().any(|t| matches!(t.base, Base::Object(id) if self.objects[id as usize].size.as_u64().is_none_or(|n| n > MAX_CELLS)))
+    }
+
     /// Restricts the path to states where this access is defined, and logs it.
     fn check(&mut self, st: &mut State, p: &Ptr, n: u64, align: u64, write: bool, guard: &Bool) -> Res<()> {
         let mut ok = not(&p.poison);
         for t in &p.targets {
             let fine = match t.base {
-                Base::Caller(_) => and(&aligned(&t.off, align), &valid_range(&t.off, n)),
+                Base::Caller(_) => {
+                    let owned = and(&aligned(&t.off, align), &valid_range(&t.off, n));
+                    and(&owned, &not(&st.freed_at(&t.off)))
+                }
                 Base::Object(id) => {
                     let o = &self.objects[id as usize];
-                    let live = if write { st.objects.contains_key(&id) } else { o.constant.is_some() || st.objects.contains_key(&id) };
-                    if !live || o.size < n {
+                    let live = st.content(id, &self.objects).map_or_else(ff, |c| c.live);
+                    if is_false(&live) || write && o.kind == Kind::Constant {
                         ff()
                     } else {
-                        and(&aligned(&t.off, align.min(o.align)), &ule(&t.off, &u64c(o.size - n)))
+                        and(&live, &and(&aligned(&t.off, align.min(o.align)), &within(&t.off, &u64c(n), &o.size)))
                     }
                 }
             };
@@ -293,16 +399,15 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// Start positions a symbolic offset can take inside an object.
-    fn positions(&self, id: u32, off: &BV, n: u64, align: u64) -> Vec<u64> {
-        let o = &self.objects[id as usize];
-        if o.size < n {
+    /// Start positions a symbolic offset can take inside an object of `size` bytes.
+    fn positions(&self, id: u32, size: u64, off: &BV, n: u64, align: u64) -> Vec<u64> {
+        if size < n {
             return vec![];
         }
         match off.as_u64() {
-            Some(k) if k <= o.size - n => vec![k],
+            Some(k) if k <= size - n => vec![k],
             Some(_) => vec![],
-            None => (0..=o.size - n).step_by(align.clamp(1, o.align) as usize).collect(),
+            None => (0..=size - n).step_by(align.clamp(1, self.objects[id as usize].align) as usize).collect(),
         }
     }
 
@@ -320,24 +425,32 @@ impl Exec<'_> {
                         Cell::Byte { v: st.byte_at(&a), poison: st.poison_at(&a), undef: ff() }
                     })
                     .collect(),
-                Base::Object(id) => {
-                    let Some(all) = st.objects.get(&id).or(self.objects[id as usize].constant.as_ref()).cloned() else { continue };
-                    let mut acc: Option<Vec<Cell>> = None;
-                    for s in self.positions(id, &t.off, n, align) {
-                        let here = &all[s as usize..(s + n) as usize];
-                        acc = Some(match acc {
-                            None => here.to_vec(),
-                            Some(acc) => {
-                                let c = eq(&t.off, &u64c(s));
-                                here.iter().zip(&acc).map(|(x, y)| Cell::ite(&c, x, y)).collect()
-                            }
-                        });
+                Base::Object(id) => match st.content(id, &self.objects).map(|c| c.data) {
+                    None => continue,
+                    Some(Data::Bytes { data, init }) => (0..n)
+                        .map(|k| {
+                            let a = add(&t.off, &u64c(k));
+                            Cell::Byte { v: byte_of(&data, &a), poison: ff(), undef: not(&flag_of(&init, &a)) }
+                        })
+                        .collect(),
+                    Some(Data::Cells(all)) => {
+                        let mut acc: Option<Vec<Cell>> = None;
+                        for s in self.positions(id, all.len() as u64, &t.off, n, align) {
+                            let here = &all[s as usize..(s + n) as usize];
+                            acc = Some(match acc {
+                                None => here.to_vec(),
+                                Some(acc) => {
+                                    let c = eq(&t.off, &u64c(s));
+                                    here.iter().zip(&acc).map(|(x, y)| Cell::ite(&c, x, y)).collect()
+                                }
+                            });
+                        }
+                        match acc {
+                            Some(a) => a,
+                            None => continue,
+                        }
                     }
-                    match acc {
-                        Some(a) => a,
-                        None => continue,
-                    }
-                }
+                },
             };
             out = Some(match out {
                 None => cells,
@@ -358,7 +471,7 @@ impl Exec<'_> {
                         let a = add(&t.off, &u64c(k as u64));
                         let (v, poison) = self.plain_byte(cell)?;
                         if !is_false(&poison) || st.caller_poison.is_some() {
-                            let old = st.caller_poison.clone().unwrap_or_else(no_poison);
+                            let old = st.caller_poison.clone().unwrap_or_else(|| flags(false));
                             st.caller_poison = Some(old.store(&a, &ite_bool(&cond, &poison, &st.poison_at(&a))));
                         }
                         let v = if is_true(&cond) { v } else { ite(&cond, &v, &st.byte_at(&a)) };
@@ -366,16 +479,33 @@ impl Exec<'_> {
                     }
                 }
                 Base::Object(id) => {
-                    let positions = self.positions(id, &t.off, n, align);
-                    let Some(obj) = st.objects.get_mut(&id) else { continue };
-                    let obj = Rc::make_mut(obj);
-                    for s in positions {
-                        let c = and(&cond, &eq(&t.off, &u64c(s)));
-                        for (k, cell) in cells.iter().enumerate() {
-                            let slot = &mut obj[s as usize + k];
-                            *slot = Cell::ite(&c, cell, slot);
+                    let Some(mut content) = st.content(id, &self.objects) else { continue };
+                    match &mut content.data {
+                        Data::Cells(obj) => {
+                            let positions = self.positions(id, obj.len() as u64, &t.off, n, align);
+                            let obj = Rc::make_mut(obj);
+                            for s in positions {
+                                let c = and(&cond, &eq(&t.off, &u64c(s)));
+                                for (k, cell) in cells.iter().enumerate() {
+                                    let slot = &mut obj[s as usize + k];
+                                    *slot = Cell::ite(&c, cell, slot);
+                                }
+                            }
+                        }
+                        Data::Bytes { data, init } => {
+                            for (k, cell) in cells.iter().enumerate() {
+                                let a = add(&t.off, &u64c(k as u64));
+                                let (v, bad) = match cell.clone().split() {
+                                    Cell::Byte { v, poison, undef } => (v, or(&poison, &undef)),
+                                    c => self.plain_byte(&c)?,
+                                };
+                                let (v, good) = if is_true(&cond) { (v, not(&bad)) } else { (ite(&cond, &v, &byte_of(data, &a)), ite_bool(&cond, &not(&bad), &flag_of(init, &a))) };
+                                *data = data.store(&a, &v);
+                                *init = init.store(&a, &good);
+                            }
                         }
                     }
+                    st.objects.insert(id, content);
                 }
             }
         }
@@ -391,8 +521,15 @@ impl Exec<'_> {
             }
             Cell::Part(v, k, _) => {
                 let Val::Ptr(p) = &*v else { return Err("mixed data in memory".into()) };
-                if p.targets.iter().any(|t| matches!(t.base, Base::Object(_))) {
-                    return Err("address of local data escaping to the caller".into());
+                for t in &p.targets {
+                    let Base::Object(id) = t.base else { continue };
+                    match self.objects[id as usize].kind {
+                        Kind::Stack | Kind::Constant => return Err("address of local data escaping to the caller".into()),
+                        Kind::Heap(_) => {
+                            self.escaped.insert(id);
+                        }
+                        Kind::Global(_) => {}
+                    }
                 }
                 let a = self.ptr_to_int(p);
                 let lo = u32::from(k) * 8;
@@ -408,7 +545,7 @@ impl Exec<'_> {
             return Err(format!("value of {size} bytes"));
         }
         Ok(match (self.m.resolve(ty).clone(), v) {
-            (Type::Int(_), Val::Int(..)) | (Type::Ptr, Val::Ptr(_)) => {
+            (Type::Int(_) | Type::Float(_), Val::Int(..)) | (Type::Ptr, Val::Ptr(_)) => {
                 if size > 255 {
                     return Err(format!("integer of {size} bytes"));
                 }
@@ -460,13 +597,13 @@ impl Exec<'_> {
                 }
                 Ok(Val::Agg(out))
             }
-            t @ (Type::Int(_) | Type::Ptr) => {
+            t @ (Type::Int(_) | Type::Float(_) | Type::Ptr) => {
                 // A value read back exactly as it was written.
                 if let Some(Cell::Part(v, 0, n)) = cells.first() {
                     let whole = usize::from(*n) == cells.len()
                         && cells.iter().enumerate().all(|(i, c)| matches!(c, Cell::Part(w, k, _) if usize::from(*k) == i && (Rc::ptr_eq(v, w) || v == w)));
                     match (&t, &**v) {
-                        (Type::Int(w), Val::Int(b, _)) if whole && b.width() == *w => return Ok((**v).clone()),
+                        (Type::Int(w) | Type::Float(w), Val::Int(b, _)) if whole && b.width() == *w => return Ok((**v).clone()),
                         (Type::Ptr, Val::Ptr(_)) if whole => return Ok((**v).clone()),
                         (Type::Int(64), Val::Ptr(p)) if whole => {
                             let a = self.ptr_to_int(p);
@@ -491,7 +628,7 @@ impl Exec<'_> {
                 }
                 let bits = bits.ok_or("empty access")?;
                 Ok(match t {
-                    Type::Int(w) => Val::int(trunc(&bits, w)).add_poison(&bad),
+                    Type::Int(w) | Type::Float(w) => Val::int(trunc(&bits, w)).add_poison(&bad),
                     _ => {
                         if self.exposed && !is_num(&bits) {
                             return Err("integer turned back into a pointer".into());

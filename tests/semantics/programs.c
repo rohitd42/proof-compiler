@@ -1,3 +1,4 @@
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -51,3 +52,30 @@ uint32_t dispatch(uint32_t x, uint8_t steps) {
     }
     return x;
 }
+
+double float_steps(double a, float b, int32_t c) { return sqrt(fabs(a)) * b - c / 3.0 + floorf(b); }
+float float_average(const float *p, size_t n) { float s = 0; for (size_t i = 0; i < n; i++) s += p[i]; return n ? s / n : -1; }
+int32_t float_order(double a, double b) { return a < b ? -1 : a > b ? 1 : a == b ? 0 : 2; }
+uint32_t heap_reverse(const uint8_t *p, size_t n) {
+    uint8_t *t = malloc(n + 1);
+    if (!t) abort();
+    for (size_t i = 0; i < n; i++) t[n - 1 - i] = p[i];
+    t[n] = 5;
+    uint32_t r = 0;
+    for (size_t i = 0; i <= n; i++) r = r * 31 + t[i];
+    free(t);
+    return r;
+}
+uint32_t heap_grow(uint32_t x) {
+    uint32_t *p = calloc(2, 4);
+    if (!p) abort();
+    p[0] = x;
+    p = realloc(p, 16);
+    if (!p) abort();
+    p[2] = p[0] + p[1];
+    p[3] = 9;
+    uint32_t r = p[0] ^ p[2] * p[3];
+    free(p);
+    return r;
+}
+uint32_t text_length(uint8_t a, uint8_t b) { char t[4] = {(char)a, (char)b, 'x', 0}; return strlen(t); }

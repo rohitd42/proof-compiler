@@ -124,7 +124,12 @@ pub fn lex(text: &str) -> Result<Vec<Token>, String> {
                 Tok::Dots
             }
             _ if is_name(c) => {
-                let j = word_end(i);
+                let mut j = word_end(i);
+                // Exponents: `1.5e+00`.
+                let number = c.is_ascii_digit() || (c == b'-' && s.get(i + 1).is_some_and(u8::is_ascii_digit));
+                if number && s[j - 1] == b'e' && s.get(j) == Some(&b'+') {
+                    j = word_end(j + 1);
+                }
                 let w = text_of(i, j);
                 i = j;
                 if s.get(i) == Some(&b':') {

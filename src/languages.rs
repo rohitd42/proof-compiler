@@ -20,6 +20,9 @@ pub struct Language {
     pub extensions: Vec<String>,
     pub ir: Vec<String>,
     pub shared: Option<Vec<String>>,
+    /// Calls to functions whose names contain one of these have no effect.
+    #[serde(default)]
+    pub ignore: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -72,8 +75,9 @@ impl Languages {
         let ll = dir.path().join("out.ll");
         run_compiler(&language.ir, file, &ll, opt)?;
         let bytes = std::fs::read(&ll).with_context(|| format!("{name}: the compiler wrote no output"))?;
-        let module = parse_module(&String::from_utf8_lossy(&bytes))
+        let mut module = parse_module(&String::from_utf8_lossy(&bytes))
             .map_err(|e| anyhow!("reading the LLVM IR of {}: {e}", file.display()))?;
+        module.ignored_calls = language.ignore.clone();
         Ok(Program {
             language: name.into(),
             file: file.into(),

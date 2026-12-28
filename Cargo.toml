@@ -14,6 +14,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27.0"
 toml = "1.2.3"
 z3 = "0.25.2"
+z3-sys = "0.14.4"
 
 [features]
 # Download a prebuilt Z3 instead of linking the system's libz3.

@@ -68,3 +68,12 @@ pub extern "C" fn collatz(x: u8) -> u32 {
     while x != 1 { x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }; steps += 1; }
     steps
 }
+
+#[no_mangle] pub extern "C" fn float_steps(a: f64, b: f32, c: i32) -> f64 { a.abs().sqrt() * b as f64 - c as f64 / 3.0 + b.floor() as f64 }
+#[no_mangle] pub extern "C" fn float_casts(a: f64, b: i64) -> i64 { (a as i64).wrapping_add(b as f32 as i64) ^ (a as f32).to_bits() as i64 }
+#[no_mangle] pub extern "C" fn float_limits(a: f32, b: f32) -> f32 { a.max(b).min(100.0).clamp(-5.0, 50.0) }
+#[no_mangle] pub extern "C" fn boxed_pair(a: u32, b: u32) -> u32 {
+    let x = Box::new([a, b]);
+    let y = Box::new(x[1]);
+    x[0].wrapping_mul(7) ^ *y
+}

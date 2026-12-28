@@ -63,6 +63,7 @@ fn compare(p: &Program, unwind: u32, inputs: usize, seed: u64) -> Tally {
                                 Type::Ptr => BUFFER + 16 * rnd.below(3),
                                 _ if f.reg_names[p.reg] == "n" => rnd.below(5),
                                 Type::Int(w) => rnd.interesting(w),
+                                Type::Float(w) => rnd.float(w),
                                 _ => panic!("{name}: parameter type"),
                             })
                             .collect();
@@ -90,10 +91,18 @@ fn compare(p: &Program, unwind: u32, inputs: usize, seed: u64) -> Tally {
                             }
                             other => panic!("{name}{args:?}: predicted {want:?}, got {other:?}"),
                         };
-                        assert_eq!(&got, want, "{name}{args:x?}");
+                        // Which NaN comes out is not specified.
+                        let nan = |p: &Predicted| match (p, &f.ret) {
+                            (Predicted::Returned { value: Some(v), .. }, Type::Float(32)) => f32::from_bits(*v as u32).is_nan(),
+                            (Predicted::Returned { value: Some(v), .. }, Type::Float(_)) => f64::from_bits(*v as u64).is_nan(),
+                            _ => false,
+                        };
+                        if !(nan(&got) && nan(want)) {
+                            assert_eq!(&got, want, "{name}{args:x?}");
+                        }
                         t.compared += 1;
                     }
-                    assert!(t.compared > 0, "{name}: predicted undefined for every input");
+                    assert!(t.compared > 0, "{name}: undefined or ruled out for every input");
                     let mut all = total.lock().unwrap();
                     all.compared += t.compared;
                     all.aborted += t.aborted;
@@ -209,6 +218,68 @@ fn intrinsics() {
     let text: String = [8, 16, 32, 64].map(intrinsics_ir).concat();
     let t = check_ir(&text, 60);
     assert!(t.compared > 5000, "{t:?}");
+}
+
+fn floats_ir() -> String {
+    let mut s = String::new();
+    for (t, w) in [("float", 32), ("double", 64)] {
+        let mut define = |name: &str, ret: &str, params: usize, body: String| {
+            let params: Vec<String> = ["%a", "%b", "%c"][..params].iter().map(|p| format!("{t} {p}")).collect();
+            writeln!(s, "define {ret} @{name}_{w}({}) {{\n  %r = {body}\n  ret {ret} %r\n}}", params.join(", ")).unwrap();
+        };
+        for op in ["fadd", "fsub", "fmul", "fdiv"] {
+            define(op, t, 2, format!("{op} {t} %a, %b"));
+        }
+        define("fneg", t, 1, format!("fneg {t} %a"));
+        define("constants", t, 1, format!("fadd {t} %a, 1.5e+00"));
+        define("nnan", t, 2, format!("fadd nnan ninf {t} %a, %b"));
+        for p in ["oeq", "ogt", "oge", "olt", "ole", "one", "ord", "ueq", "ugt", "uge", "ult", "ule", "une", "uno"] {
+            define(&format!("fcmp_{p}"), "i1", 2, format!("fcmp {p} {t} %a, %b"));
+        }
+        for i in ["i8", "i32", "i64"] {
+            for op in ["fptosi", "fptoui"] {
+                define(&format!("{op}_{i}"), i, 1, format!("{op} {t} %a to {i}"));
+            }
+        }
+        define("bits", &format!("i{w}"), 1, format!("bitcast {t} %a to i{w}"));
+        let calls = |s: &mut String, name: &str, n: usize| {
+            let id = name.replace('.', "_");
+            let types = vec![t; n].join(", ");
+            let params: Vec<String> = ["%a", "%b", "%c"][..n].iter().map(|p| format!("{t} {p}")).collect();
+            let params = params.join(", ");
+            writeln!(s, "declare {t} @llvm.{name}.f{w}({types})\ndefine {t} @{id}_{w}({params}) {{\n  %r = call {t} @llvm.{name}.f{w}({params})\n  ret {t} %r\n}}").unwrap();
+        };
+        for n in ["sqrt", "fabs", "floor", "ceil", "trunc", "rint", "nearbyint", "round", "roundeven"] {
+            calls(&mut s, n, 1);
+        }
+        // Not minimumnum and maximumnum: clang 21 compiles maximumnum(2, 1) to 1
+        // on x86. Rust's f32::max uses them, so rust_programs covers them.
+        for n in ["copysign", "minimum", "maximum"] {
+            calls(&mut s, n, 2);
+        }
+        calls(&mut s, "fma", 3);
+        calls(&mut s, "fmuladd", 3);
+        for i in ["i8", "i32", "i64"] {
+            for op in ["sitofp", "uitofp"] {
+                writeln!(s, "define {t} @{op}_{i}_{w}({i} %a) {{\n  %r = {op} {i} %a to {t}\n  ret {t} %r\n}}").unwrap();
+            }
+            for op in ["fptosi", "fptoui"] {
+                writeln!(s, "declare {i} @llvm.{op}.sat.{i}.f{w}({t})\ndefine {i} @{op}_sat_{i}_{w}({t} %a) {{\n  %r = call {i} @llvm.{op}.sat.{i}.f{w}({t} %a)\n  ret {i} %r\n}}").unwrap();
+            }
+        }
+        writeln!(s, "declare i1 @llvm.is.fpclass.f{w}({t}, i32 immarg)").unwrap();
+        for bit in 0..10 {
+            writeln!(s, "define i1 @class{bit}_{w}({t} %a) {{\n  %r = call i1 @llvm.is.fpclass.f{w}({t} %a, i32 {})\n  ret i1 %r\n}}", 1 << bit).unwrap();
+        }
+    }
+    s += "define float @narrow(double %a) {\n  %r = fptrunc double %a to float\n  ret float %r\n}\n";
+    s + "define double @widen(float %a) {\n  %r = fpext float %a to double\n  ret double %r\n}\n"
+}
+
+#[test]
+fn floats() {
+    let t = check_ir(&floats_ir(), 100);
+    assert!(t.compared > 8000 && t.undefined > 200, "{t:?}");
 }
 
 #[test]

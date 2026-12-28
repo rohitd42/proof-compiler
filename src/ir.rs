@@ -43,6 +43,10 @@ pub enum Value {
     /// Decimal digits, with a leading `-` when negative.
     Int(String),
     Bool(bool),
+    /// The bits of a `double`, converted to the constant's own type when used.
+    Double(u64),
+    /// Bits in the format of the constant's own type.
+    FloatBits(u64),
     Null,
     Undef,
     Poison,
@@ -70,6 +74,8 @@ pub struct Attrs {
     pub align: Option<u64>,
     pub dereferenceable: Option<u64>,
     pub range: Option<Range>,
+    /// This argument is an allocation's alignment.
+    pub allocalign: bool,
     /// `byval`, `sret` and similar attributes that change how an argument is passed.
     pub passing: Option<String>,
     /// A calling convention other than the C one.
@@ -95,7 +101,32 @@ pub enum BinOp { Add, Sub, Mul, UDiv, SDiv, URem, SRem, Shl, LShr, AShr, And, Or
 pub enum Pred { Eq, Ne, Ugt, Uge, Ult, Ule, Sgt, Sge, Slt, Sle }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Cast { Trunc, ZExt, SExt, PtrToInt, IntToPtr, BitCast }
+pub enum Cast {
+    Trunc, ZExt, SExt, PtrToInt, IntToPtr, BitCast,
+    FpTrunc, FpExt, FpToSi, FpToUi, SiToFp, UiToFp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FBin { Add, Sub, Mul, Div, Rem }
+
+/// Fast-math permissions that change results.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Fast {
+    pub nnan: bool,
+    pub ninf: bool,
+    pub nsz: bool,
+    /// Reordering and approximation: results depend on later compiler choices.
+    pub loose: bool,
+}
+
+/// Float comparison: true if any listed relation holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FPred {
+    pub less: bool,
+    pub equal: bool,
+    pub greater: bool,
+    pub unordered: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
@@ -104,19 +135,28 @@ pub struct Call {
     pub callee: Value,
     pub args: Vec<(Type, Attrs, Value)>,
     pub noreturn: bool,
+    pub fast: Fast,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rmw { Xchg, Add, Sub, And, Nand, Or, Xor, Max, Min, UMax, UMin }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Bin(BinOp, Flags, Type, Value, Value),
+    FNeg(Fast, Type, Value),
+    FBin(FBin, Fast, Type, Value, Value),
+    Fcmp(FPred, Fast, Type, Value, Value),
+    AtomicRmw { op: Rmw, ptr: Value, ty: Type, value: Value },
+    CmpXchg { ptr: Value, ty: Type, expected: Value, new: Value },
     Icmp(Pred, Flags, Type, Value, Value),
     Cast(Cast, Flags, Type, Value, Type),
     Select(Typed, Typed, Typed),
     Freeze(Typed),
     Phi(Type, Vec<(Value, String)>),
     Gep(Flags, Type, Box<Typed>, Vec<Typed>),
-    Load { ty: Type, ptr: Value, align: Option<u64>, noundef: bool, nonnull: bool, range: Option<Range> },
-    Store { ty: Type, value: Value, ptr: Value, align: Option<u64> },
+    Load { atomic: bool, ty: Type, ptr: Value, align: Option<u64>, noundef: bool, nonnull: bool, range: Option<Range> },
+    Store { atomic: bool, ty: Type, value: Value, ptr: Value, align: Option<u64> },
     Alloca { ty: Type, count: Option<Typed>, align: Option<u64> },
     Call(Box<Call>),
     ExtractValue(Typed, Vec<u64>),
@@ -164,6 +204,27 @@ pub struct Param {
     pub reg: Reg,
 }
 
+/// Function attributes that matter to the checker.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FnAttrs {
+    pub noreturn: bool,
+    /// Does not read or write any memory.
+    pub pure: bool,
+    /// LLVM's description of an allocation function, such as `alloc,zeroed,aligned`.
+    pub allockind: Option<String>,
+    /// Which argument holds the size, and optionally the element count.
+    pub allocsize: Option<(usize, Option<usize>)>,
+}
+
+impl FnAttrs {
+    pub fn merge(&mut self, o: &FnAttrs) {
+        self.noreturn |= o.noreturn;
+        self.pure |= o.pure;
+        self.allockind = self.allockind.take().or_else(|| o.allockind.clone());
+        self.allocsize = self.allocsize.or(o.allocsize);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
@@ -171,7 +232,7 @@ pub struct Function {
     pub ret_attrs: Attrs,
     pub params: Vec<Param>,
     pub vararg: bool,
-    pub noreturn: bool,
+    pub attrs: FnAttrs,
     /// Empty for declarations.
     pub blocks: Vec<Block>,
     pub reg_names: Vec<String>,
@@ -185,6 +246,10 @@ pub struct Global {
     pub init: Option<Value>,
     pub constant: bool,
     pub align: Option<u64>,
+    /// Defined elsewhere, so its name means the same thing to everyone.
+    pub external: bool,
+    pub internal: bool,
+    pub thread_local: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -193,6 +258,9 @@ pub struct Module {
     pub globals: HashMap<String, Global>,
     pub aliases: HashMap<String, String>,
     pub functions: HashMap<String, Function>,
+    /// Calls to functions whose names contain one of these do nothing. Set by the
+    /// language configuration.
+    pub ignored_calls: Vec<String>,
 }
 
 fn round_up(n: u64, align: u64) -> u64 {

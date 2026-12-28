@@ -3,7 +3,7 @@
 
 mod common;
 use common::*;
-use proof_compiler::equiv::{Options, Verdict, narrow, native_input};
+use proof_compiler::equiv::{Options, Predicted, Predictor, Side, Verdict, narrow, native_input};
 use proof_compiler::ir::Type;
 use proof_compiler::languages::Program;
 use proof_compiler::replay::{self, Native};
@@ -11,16 +11,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-const SWAPS: [(&str, &str); 22] = [
+const SWAPS: [(&str, &str); 27] = [
     (" + ", " - "), (" - ", " + "), (" < ", " <= "), (" > ", " >= "), (" >= ", " > "), (" == ", " != "),
     (" & ", " | "), (" | ", " & "), (" ^ ", " | "), (" << ", " >> "), (" >> ", " << "), (" && ", " || "),
     (" || ", " && "), (" ? ", " ? 1 + "), ("++", "--"), ("(int64_t)", ""), ("uint8_t i", "int8_t i"),
     ("0", "1"), ("1", "2"), ("8", "7"), ("p[1]", "p[0]"), ("else ", ""),
+    (" * ", " + "), (" += ", " -= "), (" *= ", " += "), (" / ", " * "), ("s += ", "s = "),
 ];
 
 /// Every single-token change, one mutant per function body it falls in.
-fn mutants(source: &str) -> Vec<(String, String)> {
-    let start = source.find("uint32_t average").unwrap();
+fn mutants(source: &str, first: &str) -> Vec<(String, String)> {
+    let start = source.find(first).unwrap();
     let (head, body) = source.split_at(start);
     let mut out = vec![];
     // Function bodies start in column zero, so this finds each definition.
@@ -35,8 +36,11 @@ fn mutants(source: &str) -> Vec<(String, String)> {
     defs.push(body.len());
     for w in defs.windows(2) {
         let def = &body[w[0]..w[1]];
-        let open = def.find('{').unwrap();
-        let name = def[..def.find('(').unwrap()].rsplit([' ', '*']).next().unwrap();
+        let (Some(open), Some(params)) = (def.find('{'), def.find('(')) else { continue };
+        if params > open {
+            continue;
+        }
+        let name = def[..params].rsplit([' ', '*']).next().unwrap();
         for (from, to) in SWAPS {
             for (i, _) in def.match_indices(from).filter(|(i, _)| *i > open || from.contains("_t ")) {
                 let changed = format!("{}{to}{}", &def[..i], &def[i + from.len()..]);
@@ -47,13 +51,20 @@ fn mutants(source: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Runs both versions natively; true if some input tells them apart. Inputs that
-/// never finish are outside a bounded claim, and only count against a full one.
-fn observably_different(a: &Program, b: &Program, name: &str, bounded: bool) -> bool {
+/// Runs both versions natively; true if some input covered by the claim tells
+/// them apart.
+fn observably_different(a: &Program, b: &Program, name: &str, bound: Option<u32>) -> bool {
     let (fa, fb) = (a.module.function(name).unwrap(), b.module.function(name).unwrap());
     let mut rnd = Random(4242);
     let (mut ia, mut ib) = (vec![], vec![]);
-    for _ in 0..1000 {
+    // A bounded claim is only about inputs that keep both versions within it.
+    let models = bound.map(|n| {
+        [a, b].map(|p| Predictor::new(Side { label: "x", module: &p.module, function: name, library: None }, n).unwrap())
+    });
+    let covered = |args: &[u64], memory: &[(u64, u8)]| {
+        models.iter().flatten().all(|m| m.predict(args, memory).is_some_and(|r| r != Predicted::Unknown))
+    };
+    for _ in 0..if bound.is_some() { 200 } else { 1000 } {
         let memory: Vec<(u64, u8)> = (0..64).map(|k| (0x300000 + k, rnd.interesting(8) as u8)).collect();
         let args: Vec<u64> = fa
             .params
@@ -62,12 +73,15 @@ fn observably_different(a: &Program, b: &Program, name: &str, bounded: bool) -> 
             .map(|(i, p)| match p.ty {
                 Type::Ptr => 0x300010 + 16 * i as u64,
                 Type::Int(64) if fa.params.len() > 1 => rnd.below(5),
-                // Stay within the default loop bound.
-                _ if name == "factorial" => rnd.below(8),
+                _ if ["n", "rows", "cols", "e", "steps"].contains(&fb.reg_names[fb.params[i].reg].as_str()) => rnd.below(9),
+                Type::Float(w) => rnd.float(w),
                 Type::Int(w) => rnd.interesting(w),
                 _ => panic!("parameter type"),
             })
             .collect();
+        if !covered(&args, &memory) {
+            continue;
+        }
         ia.push(native_input(&a.module, fa, &args, &memory).unwrap());
         ib.push(native_input(&b.module, fb, &args, &memory).unwrap());
     }
@@ -76,10 +90,8 @@ fn observably_different(a: &Program, b: &Program, name: &str, bounded: bool) -> 
         let ra = replay::run(&runner(), &la, name, ia).unwrap();
         let rb = replay::run(&runner(), &lb, name, ib).unwrap();
         for (x, y) in ra.into_iter().zip(rb) {
-            if bounded && [&x, &y].contains(&&Native::TimedOut) {
-                return false;
-            }
-            if narrow(&a.module, fa, x) != narrow(&b.module, fb, y) {
+            let (x, y) = (narrow(&a.module, fa, x), narrow(&b.module, fb, y));
+            if x != y && !both_nan(&fa.ret, &x, &y) {
                 return true;
             }
         }
@@ -87,13 +99,36 @@ fn observably_different(a: &Program, b: &Program, name: &str, bounded: bool) -> 
     false
 }
 
+fn both_nan(ret: &Type, x: &Native, y: &Native) -> bool {
+    let nan = |n: &Native| match (n, ret) {
+        (Native::Returned { value, .. }, Type::Float(32)) => f32::from_bits(*value as u32).is_nan(),
+        (Native::Returned { value, .. }, Type::Float(_)) => f64::from_bits(*value).is_nan(),
+        _ => false,
+    };
+    nan(x) && nan(y)
+}
+
 #[test]
 fn broken_versions_are_caught() {
-    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pairs/equal.c")).unwrap();
-    let rust = compile("pairs/equal.rs", "1");
+    let different = check_mutants("equal", "uint32_t average", "", 100);
+    assert!(different > 80, "only {different} mutants were told apart");
+}
+
+/// The same for code that needs induction, floats or the heap.
+#[test]
+fn broken_loops_floats_and_heap_code_are_caught() {
+    let different = check_mutants("extended_equal", "uint32_t loop_sum", "loop_ recursive_ float_ heap_local", 100);
+    assert!(different > 80, "only {different} mutants were told apart");
+}
+
+/// Returns how many broken versions were recognised as different.
+fn check_mutants(file: &str, first: &str, prefixes: &str, at_least: usize) -> usize {
+    let source = std::fs::read_to_string(format!("{}/tests/pairs/{file}.c", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let rust = compile(&format!("pairs/{file}.rs"), "1");
     rust.library().unwrap();
-    let all = mutants(&source);
-    assert!(all.len() > 100, "only {} mutants", all.len());
+    let mut all = mutants(&source, first);
+    all.retain(|(n, _)| prefixes.is_empty() || prefixes.split(' ').any(|p| n.starts_with(p)));
+    assert!(all.len() > at_least, "only {} mutants", all.len());
     let next = AtomicUsize::new(0);
     let counts = [const { AtomicUsize::new(0) }; 3];
     let wrong = Mutex::new(vec![]);
@@ -116,7 +151,8 @@ fn broken_versions_are_caught() {
                             counts[1].fetch_add(1, Ordering::Relaxed)
                         }
                         v @ (Verdict::Proved | Verdict::ProvedUpTo(_)) => {
-                            if observably_different(&rust, &c, name, v != Verdict::Proved) {
+                            let bound = if let Verdict::ProvedUpTo(n) = v { Some(n) } else { None };
+                            if observably_different(&rust, &c, name, bound) {
                                 wrong.lock().unwrap().push(format!("{name}: claimed {v:?}\n{text}"));
                             }
                             counts[2].fetch_add(1, Ordering::Relaxed)
@@ -127,8 +163,8 @@ fn broken_versions_are_caught() {
         }
     });
     let [different, unknown, equal] = counts.map(|c| c.into_inner());
-    eprintln!("{} mutants: {different} different, {equal} still equal, {unknown} unknown", all.len());
+    eprintln!("{file}: {} mutants: {different} different, {equal} still equal, {unknown} unknown", all.len());
     let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{} wrong verdicts\n{}", wrong.len(), wrong.join("\n---\n"));
-    assert!(different > 80, "only {different} mutants were told apart");
+    different
 }

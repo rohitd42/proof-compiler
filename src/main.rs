@@ -155,7 +155,11 @@ fn render(name: &str, r: &Report, labels: &[String; 2]) -> String {
     let mut out = match &r.verdict {
         Verdict::Proved => format!("PROVED          {name}\n"),
         Verdict::ProvedUpTo(n) => format!("PROVED UP TO {n:<2} {name}  (inputs needing at most {n} iterations of each loop)\n"),
-        Verdict::Unknown(why) => format!("UNKNOWN         {name}  ({why})\n"),
+        Verdict::Unknown(why) => {
+            // Code from a compiled library is only visible once it is inlined.
+            let hint = if why.contains("external function _") { "; a higher --opt-level may help" } else { "" };
+            format!("UNKNOWN         {name}  ({why}{hint})\n")
+        }
         Verdict::Different(c) => {
             let mut s = format!("DIFFERENT       {name}\n");
             for (n, v) in &c.inputs {
@@ -173,6 +177,12 @@ fn render(name: &str, r: &Report, labels: &[String; 2]) -> String {
             s
         }
     };
+    if r.by_induction {
+        out += "    by induction, for any number of iterations\n";
+    }
+    if let (Some(why), Verdict::ProvedUpTo(_)) = (&r.limit, &r.verdict) {
+        out += &format!("    no proof for all inputs: {why}\n");
+    }
     if !r.assumptions.is_empty() && !matches!(r.verdict, Verdict::Unknown(_)) {
         out += &format!("    assuming {}\n", r.assumptions.join("; "));
     }

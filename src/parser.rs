@@ -52,11 +52,10 @@ fn statements(toks: &[Token]) -> Vec<&[Token]> {
 
 fn float_bits(w: &str) -> Option<u32> {
     Some(match w {
-        "half" | "bfloat" => 16,
+        "half" => 16,
         "float" => 32,
         "double" => 64,
         "x86_fp80" => 80,
-        "fp128" | "ppc_fp128" => 128,
         _ => return None,
     })
 }
@@ -155,7 +154,7 @@ impl<'a> Cursor<'a> {
             Some(Tok::Word(w)) => {
                 int_width(w).is_some()
                     || float_bits(w).is_some()
-                    || matches!(w.as_str(), "void" | "ptr" | "label" | "metadata" | "token" | "target" | "opaque" | "x86_amx")
+                    || matches!(w.as_str(), "void" | "ptr" | "label" | "metadata" | "token" | "target" | "opaque" | "x86_amx" | "bfloat" | "fp128" | "ppc_fp128")
             }
             Some(Tok::P('{' | '<' | '[')) | Some(Tok::Local(_)) => true,
             _ => false,
@@ -256,6 +255,7 @@ impl<'a> Cursor<'a> {
             "signext" => a.signext = true,
             "zeroext" => a.zeroext = true,
             "noreturn" => a.noreturn = true,
+            "allocalign" => a.allocalign = true,
             "align" => {
                 let paren = self.eat_p('(');
                 a.align = Some(self.number()?);
@@ -313,6 +313,14 @@ impl<'a> Cursor<'a> {
             Tok::Global(n) => Value::Global(n.clone()),
             Tok::Num(n) => Value::Int(n.clone()),
             Tok::CStr(b) => Value::Bytes(b.clone()),
+            Tok::P('+') => match self.word()? {
+                "inf" => Value::Double(f64::INFINITY.to_bits()),
+                "qnan" => Value::Double(f64::NAN.to_bits()),
+                w => {
+                    self.skip_group();
+                    Value::Unsupported(format!("constant +{w}"))
+                }
+            },
             Tok::P('{') => Value::Agg(self.typed_list('}')?),
             Tok::P('[') => Value::Agg(self.typed_list(']')?),
             Tok::P('<') => {
@@ -338,7 +346,12 @@ impl<'a> Cursor<'a> {
                         Value::Expr(Box::new(op))
                     }
                 }
-                w => Value::Unsupported(format!("constant {w}")),
+                "-inf" => Value::Double(f64::NEG_INFINITY.to_bits()),
+                "-qnan" => Value::Double((-f64::NAN).to_bits()),
+                w => match float_value(w) {
+                    Some(v) => v,
+                    None => Value::Unsupported(format!("constant {w}")),
+                },
             },
             t => return Err(format!("expected a value, found {t:?}")),
         })
@@ -370,6 +383,23 @@ impl<'a> Cursor<'a> {
                     self.skip_group();
                     continue;
                 }
+                _ => break,
+            }
+            self.pos += 1;
+        }
+        f
+    }
+
+    fn fast(&mut self) -> Fast {
+        let mut f = Fast::default();
+        while let Some(Tok::Word(w)) = self.peek() {
+            match w.as_str() {
+                "nnan" => f.nnan = true,
+                "ninf" => f.ninf = true,
+                "nsz" => f.nsz = true,
+                "contract" => {}
+                "arcp" | "afn" | "reassoc" => f.loose = true,
+                "fast" => f = Fast { nnan: true, ninf: true, nsz: true, loose: true },
                 _ => break,
             }
             self.pos += 1;
@@ -424,6 +454,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn call(&mut self) -> Res<Op> {
+        let fast = self.fast();
         let ret_attrs = self.attrs_until_type()?;
         let ret = self.ty()?;
         if self.is_p('(') {
@@ -449,7 +480,7 @@ impl<'a> Cursor<'a> {
             }
             self.eat_p(',');
         }
-        Ok(Op::Call(Box::new(Call { ret, ret_attrs, callee, args, noreturn: false })))
+        Ok(Op::Call(Box::new(Call { ret, ret_attrs, callee, args, noreturn: false, fast })))
     }
 
     /// Reads trailing `, align N` and `, !kind !N` annotations of a load or store.
@@ -485,7 +516,25 @@ impl<'a> Cursor<'a> {
             self.expect_p(',')?;
             return Ok(Op::Bin(b, f, t, a, self.value()?));
         }
+        let float_op = match w {
+            "fadd" => Some(FBin::Add),
+            "fsub" => Some(FBin::Sub),
+            "fmul" => Some(FBin::Mul),
+            "fdiv" => Some(FBin::Div),
+            "frem" => Some(FBin::Rem),
+            _ => None,
+        };
+        if let Some(b) = float_op {
+            let f = self.fast();
+            let (t, a) = self.typed()?;
+            self.expect_p(',')?;
+            return Ok(Op::FBin(b, f, t, a, self.value()?));
+        }
         if let Some(c) = cast_op(w) {
+            let fast = self.fast();
+            if fast.loose {
+                return Err("fast-math conversion".into());
+            }
             let f = self.flags();
             let (t, v) = self.typed()?;
             if !self.eat_word("to") {
@@ -513,7 +562,56 @@ impl<'a> Cursor<'a> {
                 self.expect_p(',')?;
                 Op::Icmp(p, f, t, a, self.value()?)
             }
+            "fneg" => {
+                let f = self.fast();
+                let (t, v) = self.typed()?;
+                Op::FNeg(f, t, v)
+            }
+            "fcmp" => {
+                let f = self.fast();
+                let p = self.word()?;
+                let p = float_pred(p).ok_or_else(|| format!("comparison {p}"))?;
+                let (t, a) = self.typed()?;
+                self.expect_p(',')?;
+                Op::Fcmp(p, f, t, a, self.value()?)
+            }
+            "fence" => Op::Nop,
+            "atomicrmw" => {
+                if self.is_word("volatile") {
+                    return Err("volatile access".into());
+                }
+                let op = match self.word()? {
+                    "xchg" => Rmw::Xchg,
+                    "add" => Rmw::Add,
+                    "sub" => Rmw::Sub,
+                    "and" => Rmw::And,
+                    "nand" => Rmw::Nand,
+                    "or" => Rmw::Or,
+                    "xor" => Rmw::Xor,
+                    "max" => Rmw::Max,
+                    "min" => Rmw::Min,
+                    "umax" => Rmw::UMax,
+                    "umin" => Rmw::UMin,
+                    w => return Err(format!("atomicrmw {w}")),
+                };
+                let (_, ptr) = self.typed()?;
+                self.expect_p(',')?;
+                let (ty, value) = self.typed()?;
+                Op::AtomicRmw { op, ptr, ty, value }
+            }
+            "cmpxchg" => {
+                self.eat_word("weak");
+                if self.is_word("volatile") {
+                    return Err("volatile access".into());
+                }
+                let (_, ptr) = self.typed()?;
+                self.expect_p(',')?;
+                let (ty, expected) = self.typed()?;
+                self.expect_p(',')?;
+                Op::CmpXchg { ptr, ty, expected, new: self.typed()?.1 }
+            }
             "select" => {
+                self.fast();
                 let c = self.typed()?;
                 self.expect_p(',')?;
                 let a = self.typed()?;
@@ -522,6 +620,7 @@ impl<'a> Cursor<'a> {
             }
             "freeze" => Op::Freeze(self.typed()?),
             "phi" => {
+                self.fast();
                 let t = self.ty()?;
                 let mut inc = vec![];
                 loop {
@@ -542,23 +641,25 @@ impl<'a> Cursor<'a> {
                 self.gep(f)?
             }
             "load" => {
-                if self.is_word("atomic") || self.is_word("volatile") {
-                    return Err(format!("{} load", self.word()?));
+                let atomic = self.eat_word("atomic");
+                if self.is_word("volatile") {
+                    return Err("volatile access".into());
                 }
                 let ty = self.ty()?;
                 self.expect_p(',')?;
                 let (_, ptr) = self.typed()?;
                 let (align, noundef, nonnull, range) = self.memory_tail();
-                Op::Load { ty, ptr, align, noundef, nonnull, range }
+                Op::Load { atomic, ty, ptr, align, noundef, nonnull, range }
             }
             "store" => {
-                if self.is_word("atomic") || self.is_word("volatile") {
-                    return Err(format!("{} store", self.word()?));
+                let atomic = self.eat_word("atomic");
+                if self.is_word("volatile") {
+                    return Err("volatile access".into());
                 }
                 let (ty, value) = self.typed()?;
                 self.expect_p(',')?;
                 let (_, ptr) = self.typed()?;
-                Op::Store { ty, value, ptr, align: self.memory_tail().0 }
+                Op::Store { atomic, ty, value, ptr, align: self.memory_tail().0 }
             }
             "alloca" => {
                 let ty = self.ty()?;
@@ -630,16 +731,20 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
-    /// `noreturn` can sit on the call itself or in one of its attribute groups.
-    fn has_noreturn(&self, groups: &HashMap<String, bool>) -> bool {
-        self.toks[self.pos..].iter().any(|t| match &t.tok {
-            Tok::Word(w) => w == "noreturn",
-            Tok::AttrGroup(g) => groups.get(g).copied().unwrap_or(false),
-            _ => false,
-        })
+    /// Attributes from here to the end of the statement, including those in
+    /// referenced groups.
+    fn fn_attrs(&self, groups: &HashMap<String, FnAttrs>) -> FnAttrs {
+        let mut a = attrs_in(&self.toks[self.pos.min(self.toks.len())..]);
+        for t in &self.toks[self.pos.min(self.toks.len())..] {
+            if let Tok::AttrGroup(g) = &t.tok
+                && let Some(g) = groups.get(g) {
+                    a.merge(g);
+                }
+        }
+        a
     }
 
-    fn header(&mut self, groups: &HashMap<String, bool>) -> Res<Function> {
+    fn header(&mut self, groups: &HashMap<String, FnAttrs>) -> Res<Function> {
         let internal = self
             .toks
             .iter()
@@ -672,14 +777,14 @@ impl<'a> Cursor<'a> {
             params.push(Param { ty, attrs, reg });
             self.eat_p(',');
         }
-        let noreturn = self.has_noreturn(groups);
+        let attrs = self.fn_attrs(groups);
         Ok(Function {
             name: name.clone(),
             ret,
             ret_attrs,
             params,
             vararg,
-            noreturn,
+            attrs,
             // An unlabelled entry block takes the next number after the parameters.
             blocks: vec![Block { name: unnamed.to_string(), insts: vec![] }],
             reg_names: vec![],
@@ -696,7 +801,7 @@ fn is_value_word(w: &str) -> bool {
 
 fn float_literal(w: &str) -> bool {
     let w = w.strip_prefix('-').unwrap_or(w);
-    w.as_bytes().first().is_some_and(|c| c.is_ascii_digit()) || w.starts_with("f0x")
+    w.as_bytes().first().is_some_and(|c| c.is_ascii_digit()) || w.starts_with("f0x") || matches!(w, "inf" | "qnan" | "nan" | "snan")
 }
 
 fn is_const_flag_op(w: &str) -> bool {
@@ -730,8 +835,80 @@ fn cast_op(w: &str) -> Option<Cast> {
         "ptrtoint" | "ptrtoaddr" => Cast::PtrToInt,
         "inttoptr" => Cast::IntToPtr,
         "bitcast" => Cast::BitCast,
+        "fptrunc" => Cast::FpTrunc,
+        "fpext" => Cast::FpExt,
+        "fptosi" => Cast::FpToSi,
+        "fptoui" => Cast::FpToUi,
+        "sitofp" => Cast::SiToFp,
+        "uitofp" => Cast::UiToFp,
         _ => return None,
     })
+}
+
+fn attrs_in(toks: &[Token]) -> FnAttrs {
+    let mut a = FnAttrs::default();
+    for (i, t) in toks.iter().enumerate() {
+        let Tok::Word(w) = &t.tok else { continue };
+        let at = |n: usize| toks.get(i + n).map(|t| &t.tok);
+        match w.as_str() {
+            "noreturn" => a.noreturn = true,
+            "memory" => a.pure = at(2) == Some(&Tok::Word("none".into())) && at(3) == Some(&Tok::P(')')),
+            "allockind" => {
+                if let Some(Tok::Str(s)) = at(2) {
+                    a.allockind = Some(String::from_utf8_lossy(s).into_owned());
+                }
+            }
+            "allocsize" => {
+                let num = |n: usize| match at(n) {
+                    Some(Tok::Num(x)) => x.parse().ok(),
+                    _ => None,
+                };
+                a.allocsize = num(2).map(|x| (x, if at(3) == Some(&Tok::P(',')) { num(4) } else { None }));
+            }
+            _ => {}
+        }
+    }
+    a
+}
+
+fn float_value(w: &str) -> Option<Value> {
+    let hex = |h: &str| u64::from_str_radix(h, 16).ok();
+    if let Some(h) = w.strip_prefix("f0x") {
+        return hex(h).map(Value::FloatBits);
+    }
+    if let Some(h) = w.strip_prefix("0x") {
+        return hex(h).map(Value::Double);
+    }
+    if let Some(h) = w.strip_prefix("0xH") {
+        return hex(h).map(Value::FloatBits);
+    }
+    float_literal(w).then(|| w.parse::<f64>().ok()).flatten().map(|x| Value::Double(x.to_bits()))
+}
+
+fn float_pred(w: &str) -> Option<FPred> {
+    let p = |less, equal, greater, unordered| Some(FPred { less, equal, greater, unordered });
+    match w {
+        "false" => p(false, false, false, false),
+        "true" => p(true, true, true, true),
+        "ord" => p(true, true, true, false),
+        "uno" => p(false, false, false, true),
+        _ => {
+            let u = match w.as_bytes().first()? {
+                b'o' => false,
+                b'u' => true,
+                _ => return None,
+            };
+            match &w[1..] {
+                "eq" => p(false, true, false, u),
+                "ne" => p(true, false, true, u),
+                "gt" => p(false, false, true, u),
+                "ge" => p(false, true, true, u),
+                "lt" => p(true, false, false, u),
+                "le" => p(true, true, false, u),
+                _ => None,
+            }
+        }
+    }
 }
 
 fn meta_range(st: &[Token]) -> Option<(String, Range)> {
@@ -765,8 +942,7 @@ pub fn parse_module(text: &str) -> Res<Module> {
         match &st[0].tok {
             Tok::Word(w) if w == "attributes" => {
                 if let Some(Tok::AttrGroup(g)) = st.get(1).map(|t| &t.tok) {
-                    let nr = st.iter().any(|t| t.tok == Tok::Word("noreturn".into()));
-                    groups.insert(g.clone(), nr);
+                    groups.insert(g.clone(), attrs_in(st));
                 }
             }
             Tok::Meta(_) => {
@@ -836,7 +1012,7 @@ fn unreadable(name: String, why: String) -> Function {
         ret_attrs: Attrs::default(),
         params: vec![],
         vararg: false,
-        noreturn: false,
+        attrs: FnAttrs::default(),
         blocks: vec![Block {
             name: "0".into(),
             insts: vec![Inst { dst: None, op: Op::Unsupported(format!("function signature ({why})")) }],
@@ -847,12 +1023,17 @@ fn unreadable(name: String, why: String) -> Function {
 }
 
 fn global(m: &mut Module, name: &str, c: &mut Cursor) {
-    let mut external = false;
+    let (mut external, mut internal, mut thread_local) = (false, false, false);
     while let Some(t) = c.peek() {
         c.pos += 1;
         let Tok::Word(w) = t else { continue };
         match w.as_str() {
             "external" | "extern_weak" => external = true,
+            "internal" | "private" => internal = true,
+            "thread_local" => {
+                thread_local = true;
+                c.skip_group();
+            }
             "alias" => {
                 let target = c.toks[c.pos..].iter().find_map(|t| match &t.tok {
                     Tok::Global(n) => Some(n.clone()),
@@ -871,7 +1052,7 @@ fn global(m: &mut Module, name: &str, c: &mut Cursor) {
                     Some(c.value().unwrap_or_else(|e| Value::Unsupported(format!("initialiser ({e})"))))
                 };
                 let align = c.memory_tail().0;
-                m.globals.insert(name.into(), Global { ty, init, constant: w == "constant", align });
+                m.globals.insert(name.into(), Global { ty, init, constant: w == "constant", align, external, internal, thread_local });
                 return;
             }
             _ => c.skip_group(),
@@ -879,7 +1060,7 @@ fn global(m: &mut Module, name: &str, c: &mut Cursor) {
     }
 }
 
-fn function_body(mut f: Function, body: &[&[Token]], header: Cursor, groups: &HashMap<String, bool>) -> Function {
+fn function_body(mut f: Function, body: &[&[Token]], header: Cursor, groups: &HashMap<String, FnAttrs>) -> Function {
     let mut regs = header.regs;
     let mut names = header.reg_names;
     for (n, st) in body.iter().enumerate() {
@@ -898,7 +1079,7 @@ fn function_body(mut f: Function, body: &[&[Token]], header: Cursor, groups: &Ha
             }
             let mut op = c.op().unwrap_or_else(Op::Unsupported);
             if let Op::Call(call) = &mut op {
-                call.noreturn = c.has_noreturn(groups);
+                call.noreturn = c.fn_attrs(groups).noreturn;
             }
             f.blocks.last_mut().unwrap().insts.push(Inst { dst, op });
         }
@@ -954,7 +1135,7 @@ mod tests {
     #[test]
     fn noreturn_through_attribute_group() {
         let m = parse_module("declare void @die() #1\ndefine void @f() {\n  tail call void @die(ptr align 8 @g) #2\n  unreachable\n}\nattributes #1 = { cold noreturn }\nattributes #2 = { newattr(x: y) noreturn }\n").unwrap();
-        assert!(m.functions["die"].noreturn);
+        assert!(m.functions["die"].attrs.noreturn);
         let Op::Call(c) = &m.functions["f"].blocks[0].insts[0].op else { panic!() };
         assert!(c.noreturn);
     }
@@ -974,6 +1155,19 @@ mod tests {
         assert!(matches!(m.functions["bad"].blocks[0].insts[0].op, Op::Unsupported(_)));
         assert!(matches!(m.functions["good"].blocks[0].insts[0].op, Op::Ret(_)));
         assert!(matches!(&m.globals["g"].init, Some(Value::Agg(v)) if v[1].1 == Value::Bytes(vec![0, b'a'])));
+    }
+
+    #[test]
+    fn floats_and_allocators() {
+        let m = parse_module("declare noalias ptr @get(i64, i64 allocalign) #3\ndefine float @f(float %x) {\n  %a = fadd nnan float %x, 1.500000e+00\n  %b = fmul float %a, 0x3FB99999A0000000\n  %c = fcmp ule float %b, +inf\n  %d = select i1 %c, float %b, float -2.5e-01\n  ret float %d\n}\nattributes #3 = { allockind(\"alloc,uninitialized,aligned\") allocsize(0) memory(none) }\n").unwrap();
+        let get = &m.functions["get"];
+        assert_eq!(get.attrs.allockind.as_deref(), Some("alloc,uninitialized,aligned"));
+        assert_eq!(get.attrs.allocsize, Some((0, None)));
+        assert!(get.attrs.pure && get.params[1].attrs.allocalign);
+        let ops: Vec<_> = m.functions["f"].blocks[0].insts.iter().map(|i| &i.op).collect();
+        assert!(matches!(ops[0], Op::FBin(FBin::Add, Fast { nnan: true, .. }, _, _, Value::Double(b)) if f64::from_bits(*b) == 1.5));
+        assert!(matches!(ops[2], Op::Fcmp(FPred { less: true, equal: true, greater: false, unordered: true }, ..)));
+        assert!(matches!(ops[3], Op::Select(_, _, (_, Value::Double(b))) if f64::from_bits(*b) == -0.25));
     }
 
     #[test]

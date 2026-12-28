@@ -16,6 +16,7 @@ pub enum Elem {
 pub struct Cfg {
     pub index: HashMap<String, usize>,
     pub order: Vec<Elem>,
+    pub succ: Vec<Vec<usize>>,
     /// Registers whose value is still needed when a block starts (after its phis).
     pub live_in: Vec<BTreeSet<Reg>>,
 }
@@ -89,11 +90,20 @@ fn value_regs(v: &Value, out: &mut BTreeSet<Reg>) {
 fn op_regs(op: &Op, out: &mut BTreeSet<Reg>) {
     let mut add = |v: &Value| value_regs(v, out);
     match op {
-        Op::Bin(_, _, _, a, b) | Op::Icmp(_, _, _, a, b) => {
+        Op::Bin(_, _, _, a, b) | Op::Icmp(_, _, _, a, b) | Op::FBin(_, _, _, a, b) | Op::Fcmp(_, _, _, a, b) => {
             add(a);
             add(b);
         }
-        Op::Cast(_, _, _, v, _) => add(v),
+        Op::Cast(_, _, _, v, _) | Op::FNeg(_, _, v) => add(v),
+        Op::AtomicRmw { ptr, value, .. } => {
+            add(ptr);
+            add(value);
+        }
+        Op::CmpXchg { ptr, expected, new, .. } => {
+            add(ptr);
+            add(expected);
+            add(new);
+        }
         Op::Select(a, b, c) => {
             add(&a.1);
             add(&b.1);
@@ -144,7 +154,58 @@ impl Cfg {
             succ.push(s);
         }
         let live_in = liveness(f, &succ);
-        Ok(Cfg { index, order: order(&succ), live_in })
+        Ok(Cfg { index, order: order(&succ), live_in, succ })
+    }
+}
+
+impl Cfg {
+    /// Blocks where every trip around the loop headed by `head` can be interrupted
+    /// exactly once, in execution order. Starts with the head itself.
+    pub fn cut_points(&self, head: usize) -> Vec<usize> {
+        fn find(elems: &[Elem], head: usize) -> Option<(&[Elem], &BTreeSet<usize>)> {
+            elems.iter().find_map(|e| match e {
+                Elem::Loop { head: h, body, blocks } if *h == head => Some((body.as_slice(), &**blocks)),
+                Elem::Loop { body, .. } => find(body, head),
+                Elem::Block(_) => None,
+            })
+        }
+        let Some((body, blocks)) = find(&self.order, head) else { return vec![] };
+        let returns_without = |skip: usize| {
+            let mut seen = BTreeSet::new();
+            let mut todo = vec![head];
+            while let Some(b) = todo.pop() {
+                for &s in self.succ[b].iter().filter(|s| blocks.contains(s) && **s != skip) {
+                    if s == head {
+                        return true;
+                    }
+                    if seen.insert(s) {
+                        todo.push(s);
+                    }
+                }
+            }
+            false
+        };
+        // Blocks of inner loops run several times per trip, so they do not count.
+        let direct = body.iter().filter_map(|e| match e {
+            Elem::Block(b) => Some(*b),
+            Elem::Loop { .. } => None,
+        });
+        std::iter::once(head).chain(direct.filter(|b| !returns_without(*b))).collect()
+    }
+
+    /// Loop heads in program order, outer loops before the loops inside them.
+    pub fn loop_heads(&self) -> Vec<usize> {
+        fn walk(elems: &[Elem], out: &mut Vec<usize>) {
+            for e in elems {
+                if let Elem::Loop { head, body, .. } = e {
+                    out.push(*head);
+                    walk(body, out);
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&self.order, &mut out);
+        out
     }
 }
 

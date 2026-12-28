@@ -14,11 +14,16 @@ pub const RUN_COMMAND: &str = "__run-native";
 const PAGE: u64 = 4096;
 const SECONDS_PER_INPUT: u32 = 2;
 pub const MAX_ARGS: usize = 6;
+pub const MAX_FLOATS: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Input {
     /// Register contents, already extended the way the callee expects.
     pub args: Vec<u64>,
+    /// Bits of floating-point arguments, which travel in registers of their own.
+    pub floats: Vec<u64>,
+    /// The result is a floating-point number.
+    pub float_result: bool,
     /// Caller memory to set up, and to read back afterwards.
     pub memory: Vec<(u64, u8)>,
 }
@@ -44,7 +49,8 @@ pub fn run(exe: &Path, lib: &Path, symbol: &str, inputs: &[Input]) -> Result<Vec
     for i in inputs {
         let args: Vec<_> = i.args.iter().map(u64::to_string).collect();
         let mem: Vec<_> = i.memory.iter().map(|(a, b)| format!("{a}:{b}")).collect();
-        text += &format!("{} | {}\n", args.join(" "), mem.join(" "));
+        let floats: Vec<_> = i.floats.iter().map(u64::to_string).collect();
+        text += &format!("{} | {} | {} | {}\n", args.join(" "), floats.join(" "), i.float_result, mem.join(" "));
     }
     let mut stdin = child.stdin.take().unwrap();
     // Written from a thread: the runner answers while it is still being fed.
@@ -95,8 +101,10 @@ pub fn runner_main(lib: &str, symbol: &str) -> Result<()> {
     std::io::stdin().read_to_string(&mut text)?;
     let mut out = std::io::stdout().lock();
     for line in text.lines() {
-        let (args, mem) = line.split_once('|').context("bad input line")?;
-        let args = args.split_whitespace().map(str::parse).collect::<Result<Vec<u64>, _>>()?;
+        let parts: Vec<&str> = line.split('|').collect();
+        let [args, floats, float_result, mem] = parts[..] else { bail!("bad input line") };
+        let numbers = |s: &str| s.split_whitespace().map(str::parse).collect::<Result<Vec<u64>, _>>();
+        let (args, floats, float_result) = (numbers(args)?, numbers(floats)?, float_result.trim() == "true");
         let memory = mem
             .split_whitespace()
             .map(|m| {
@@ -104,13 +112,13 @@ pub fn runner_main(lib: &str, symbol: &str) -> Result<()> {
                 Ok((a.parse()?, b.parse()?))
             })
             .collect::<Result<Vec<(u64, u8)>>>()?;
-        writeln!(out, "{}", run_one(f, &Input { args, memory })?)?;
+        writeln!(out, "{}", run_one(f, &Input { args, floats, float_result, memory })?)?;
     }
     Ok(())
 }
 
 fn run_one(f: *mut libc::c_void, input: &Input) -> Result<String> {
-    if input.args.len() > MAX_ARGS {
+    if input.args.len() > MAX_ARGS || input.floats.len() > MAX_FLOATS {
         bail!("too many arguments");
     }
     // SAFETY: this process is single threaded, so the child may allocate. The
@@ -173,10 +181,16 @@ unsafe fn child(f: *mut libc::c_void, input: &Input, out: i32) -> ! {
             (a as *mut u8).write_volatile(b);
         }
         // Unused registers are ignored by the callee under the C convention.
-        type F = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64) -> u64;
-        let f: F = std::mem::transmute(f);
+        type F<R> = unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, f64, f64, f64, f64, f64, f64, f64, f64) -> R;
         let a = |i: usize| input.args.get(i).copied().unwrap_or(0);
-        let value = f(a(0), a(1), a(2), a(3), a(4), a(5));
+        let x = |i: usize| f64::from_bits(input.floats.get(i).copied().unwrap_or(0));
+        let value = if input.float_result {
+            let f: F<f64> = std::mem::transmute(f);
+            f(a(0), a(1), a(2), a(3), a(4), a(5), x(0), x(1), x(2), x(3), x(4), x(5), x(6), x(7)).to_bits()
+        } else {
+            let f: F<u64> = std::mem::transmute(f);
+            f(a(0), a(1), a(2), a(3), a(4), a(5), x(0), x(1), x(2), x(3), x(4), x(5), x(6), x(7))
+        };
         let mut buf = value.to_le_bytes().to_vec();
         buf.extend(input.memory.iter().map(|&(a, _)| (a as *const u8).read_volatile()));
         let n = libc::write(out, buf.as_ptr().cast(), buf.len());

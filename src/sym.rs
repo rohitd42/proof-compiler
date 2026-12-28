@@ -1,8 +1,9 @@
 //! Symbolic values, and constructors that fold constants as formulas are built.
 
 use std::rc::Rc;
-use z3::ast::{Ast, BV, Bool};
-use z3::{AstKind, DeclKind};
+use std::collections::HashSet;
+use z3::ast::{Array, Ast, BV, Bool, Dynamic};
+use z3::{AstKind, DeclKind, FuncDecl, Sort};
 
 pub fn tt() -> Bool {
     Bool::from_bool(true)
@@ -137,6 +138,55 @@ pub fn constant(text: &str, width: u32) -> Option<BV> {
     }
 }
 
+/// An unknown function: equal arguments give equal results, and nothing else is
+/// known. Both sides use the same one for the same name.
+pub fn uf(name: &str, args: &[&dyn Ast], range: &Sort) -> Dynamic {
+    let sorts: Vec<Sort> = args.iter().map(|a| a.get_sort()).collect();
+    FuncDecl::new(name, &sorts.iter().collect::<Vec<_>>(), range).apply(args)
+}
+pub fn uf_bool(name: &str, args: &[&dyn Ast]) -> Bool {
+    uf(name, args, &Sort::bool()).as_bool().unwrap()
+}
+pub fn uf_bv(name: &str, args: &[&dyn Ast], width: u32) -> BV {
+    uf(name, args, &Sort::bitvector(width)).as_bv().unwrap()
+}
+
+/// Byte contents by address, or one flag per address.
+pub fn bytes_sort() -> Sort {
+    Sort::array(&Sort::bitvector(64), &Sort::bitvector(8))
+}
+pub fn flags_sort() -> Sort {
+    Sort::array(&Sort::bitvector(64), &Sort::bool())
+}
+pub fn flags(all: bool) -> Array {
+    Array::const_array(&Sort::bitvector(64), &Bool::from_bool(all))
+}
+pub fn byte_of(a: &Array, at: &BV) -> BV {
+    a.select(at).as_bv().unwrap()
+}
+pub fn flag_of(a: &Array, at: &BV) -> Bool {
+    a.select(at).as_bool().unwrap()
+}
+
+/// Whether a formula contains a constant whose name starts with `prefix`.
+pub fn mentions(root: &dyn Ast, prefix: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut todo = vec![Dynamic::from_ast(root)];
+    while let Some(a) = todo.pop() {
+        if !seen.insert(a.clone()) || !a.is_app() {
+            continue;
+        }
+        if a.num_children() == 0 {
+            if a.decl().name().starts_with(prefix) {
+                return true;
+            }
+        } else {
+            todo.extend(a.children());
+        }
+    }
+    false
+}
+
 /// An integer's bits. One-bit values stay boolean to keep conditions readable.
 #[derive(Clone, PartialEq)]
 pub enum Bits {
@@ -186,7 +236,7 @@ pub enum Base {
     /// Memory shared with the caller; the offset is the absolute address. Tagged
     /// with the parameter the pointer came from, if known.
     Caller(Option<usize>),
-    /// A stack slot or constant private to the function.
+    /// A stack slot, constant, global variable or heap allocation.
     Object(u32),
 }
 
@@ -263,6 +313,15 @@ impl Val {
             Val::Int(_, p) => p.clone(),
             Val::Ptr(p) => p.poison.clone(),
             Val::Agg(vs) => vs.iter().fold(ff(), |a, v| or(&a, &v.poison())),
+        }
+    }
+    /// The same value where it is already known not to be poison.
+    pub fn sound(&self) -> Val {
+        match self {
+            Val::Int(b, _) => Val::Int(b.clone(), ff()),
+            Val::Ptr(p) if is_false(&p.poison) => self.clone(),
+            Val::Ptr(p) => Val::ptr(Ptr { targets: p.targets.clone(), poison: ff() }),
+            Val::Agg(vs) => Val::Agg(vs.iter().map(Val::sound).collect()),
         }
     }
     pub fn add_poison(&self, q: &Bool) -> Val {

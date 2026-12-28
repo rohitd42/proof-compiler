@@ -5,14 +5,17 @@
 //! once all the other outcomes are accounted for.
 
 use crate::cfg::{Cfg, Elem};
+use crate::float::{self, Floats};
 use crate::ir::*;
 use crate::memory::*;
+use crate::names;
 use crate::sym::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::time::Instant;
 use z3::ast::{BV, Bool};
-use z3::{FuncDecl, Params, SatResult, Solver, Sort};
+use z3::ast::{Array, Ast};
+use z3::{Params, SatResult, Solver};
 
 /// `Err` says what could not be modelled; it ends the current path.
 pub type Res<T> = Result<T, String>;
@@ -25,58 +28,135 @@ const MAX_BLOCKS: usize = 30_000;
 pub struct Known {
     /// Name shared by both sides.
     pub common: String,
-    /// Never panics and is never undefined.
+    /// Always returns: never panics, is never undefined and never runs forever.
     pub total: bool,
 }
 
+/// Everything that can happen between two points of a function.
 pub struct Outcome {
     /// Condition, return value and final state of a normal return.
     pub ret: Option<(Bool, Option<Val>, State)>,
-    pub abort: Bool,
+    pub abort: End,
+    /// Runs forever inside a call.
+    pub diverge: End,
     /// Needs more loop iterations than were unrolled.
     pub bound: Bool,
     /// Reached something the model does not cover.
     pub gave_up: Vec<(Bool, String)>,
     pub accesses: Vec<Access>,
-    /// Facts about values the executor invented.
-    pub axioms: Vec<Bool>,
-    /// Some values were chosen arbitrarily, so a difference may not be real.
-    pub nondet: bool,
-    /// Proven functions that were used without looking inside.
-    pub reused: BTreeSet<String>,
+    /// States in which a cut point was reached.
+    pub arrivals: BTreeMap<usize, Frame>,
+}
+
+/// A way to stop without returning, and what was done to the world before that.
+#[derive(Clone)]
+pub struct End {
+    pub cond: Bool,
+    pub history: BV,
+}
+
+impl End {
+    fn never() -> End {
+        End { cond: ff(), history: State::new().history }
+    }
+    pub fn add(&mut self, st: &State, also: &Bool) {
+        let c = and(&st.path.cond(), also);
+        self.history = if is_false(&self.cond) { st.history.clone() } else { ite(&c, &st.history, &self.history) };
+        self.cond = or(&self.cond, &c);
+    }
+}
+
+/// What the executor needs to know besides the code.
+#[derive(Clone, Copy)]
+pub struct Setup<'m> {
+    pub unwind: u32,
+    pub proven: &'m HashMap<String, Known>,
+    /// Functions that both sides call and neither defines.
+    pub externals: &'m BTreeSet<String>,
+    pub deadline: Instant,
+    pub exact_floats: bool,
+    /// Treat products and quotients of two unknowns as unknown functions of the
+    /// operands. What holds for every function holds for the real ones.
+    pub opaque: bool,
+    /// Treat recursive calls, given this common name, and memory operations of
+    /// unknown length as unknown functions instead of unrolling them.
+    pub summarize: Option<&'m str>,
+}
+
+/// Why a bound was needed.
+#[derive(Default)]
+pub struct Unbounded {
+    /// Heads of loops in the function itself.
+    pub heads: BTreeSet<usize>,
+    /// A loop or recursion inside another function.
+    pub elsewhere: Option<String>,
+}
+
+/// Something visible from outside, kept to explain differences.
+pub struct Event {
+    pub cond: Bool,
+    pub what: String,
+    pub args: Vec<BV>,
 }
 
 pub struct Exec<'m> {
     pub m: &'m Module,
-    pub unwind: u32,
-    pub proven: &'m HashMap<String, Known>,
+    pub setup: Setup<'m>,
     pub objects: Vec<Object>,
+    /// Facts about values the executor invented.
     pub axioms: Vec<Bool>,
     pub accesses: Vec<Access>,
+    /// Some object's address was turned into a number.
     pub exposed: bool,
-    nondet_used: bool,
-    aborts: Bool,
+    /// Some values were chosen arbitrarily, so a difference may not be real.
+    pub nondet_used: bool,
+    pub aborts: End,
+    diverges: End,
     pub bounds: Bool,
-    gave_up: Vec<(Bool, String)>,
-    reused: BTreeSet<String>,
+    pub gave_up: Vec<(Bool, String)>,
+    /// Proven functions that were used without looking inside.
+    pub reused: BTreeSet<String>,
+    pub floats: Floats,
+    /// Heap objects whose address was stored where others can see it.
+    pub escaped: BTreeSet<u32>,
+    pub allocations: u32,
+    pub log: Vec<Event>,
+    /// Assumptions made along the way, in words.
+    pub notes: BTreeSet<String>,
+    /// Global variables, output, or freeing: effects besides memory accesses.
+    pub effects: bool,
+    /// The function calls itself and the call was summarised.
+    pub recursed: bool,
+    /// Some product or quotient was treated as an unknown function.
+    pub opaque_used: bool,
+    pub unbounded: Unbounded,
+    /// Stack slots and allocations made since this was last cleared, and those a
+    /// previous run made at the same places.
+    pub made: Vec<u32>,
+    pub replay: Vec<u32>,
+    /// Blocks of the outermost function where execution pauses.
+    pub cuts: BTreeSet<usize>,
     globals: HashMap<String, u32>,
     cfgs: HashMap<String, Rc<Cfg>>,
     calls: Vec<String>,
     blocks_run: usize,
-    deadline: Instant,
+    /// Name for arbitrary values. Those chosen after a cut are not fixed values.
+    choices: &'static str,
 }
 
-type Env = Vec<Option<Val>>;
+pub type Env = Vec<Option<Val>>;
 
-struct Frame {
-    st: State,
-    env: Env,
+#[derive(Clone)]
+pub struct Frame {
+    pub st: State,
+    pub env: Env,
 }
 
 struct Run<'f> {
     f: &'f Function,
     cfg: Rc<Cfg>,
     pending: Vec<Vec<Frame>>,
+    arrivals: BTreeMap<usize, Vec<Frame>>,
     returns: Option<(State, Option<Val>)>,
     /// Loops being executed, and whether leaving them depended on the input.
     loops: Vec<(Rc<BTreeSet<usize>>, bool)>,
@@ -85,46 +165,6 @@ struct Run<'f> {
 enum Next {
     Continue,
     Stop,
-}
-
-pub fn run(m: &Module, f: &Function, args: Vec<Val>, unwind: u32, proven: &HashMap<String, Known>, deadline: Instant) -> Res<Outcome> {
-    let mut x = Exec {
-        m,
-        unwind,
-        proven,
-        objects: vec![],
-        axioms: vec![],
-        accesses: vec![],
-        exposed: false,
-        nondet_used: false,
-        aborts: ff(),
-        bounds: ff(),
-        gave_up: vec![],
-        reused: BTreeSet::new(),
-        globals: HashMap::new(),
-        cfgs: HashMap::new(),
-        calls: vec![],
-        blocks_run: 0,
-        deadline,
-    };
-    let ret = x.function(f, args, State::new())?;
-    Ok(Outcome {
-        ret: ret.map(|(st, v)| {
-            // Returning poison as a plain value means the result is undefined.
-            let bad = match &v {
-                Some(Val::Agg(_)) | None => ff(),
-                Some(v) => v.poison(),
-            };
-            (and(&st.path.cond(), &not(&bad)), v, st)
-        }),
-        abort: x.aborts,
-        bound: x.bounds,
-        gave_up: x.gave_up,
-        accesses: x.accesses,
-        axioms: x.axioms,
-        nondet: x.nondet_used,
-        reused: x.reused,
-    })
 }
 
 /// Whether `v` lies in one of the half-open, possibly wrapping ranges.
@@ -142,37 +182,138 @@ pub fn in_range(v: &BV, range: &Range) -> Res<Bool> {
 }
 
 impl<'m> Exec<'m> {
-    pub fn nondet(&mut self, width: u32) -> BV {
-        self.nondet_used = true;
-        BV::fresh_const("any", width)
+    pub fn new(m: &'m Module, setup: Setup<'m>) -> Exec<'m> {
+        Exec {
+            m,
+            setup,
+            objects: vec![],
+            axioms: vec![],
+            accesses: vec![],
+            exposed: false,
+            nondet_used: false,
+            aborts: End::never(),
+            diverges: End::never(),
+            bounds: ff(),
+            gave_up: vec![],
+            reused: BTreeSet::new(),
+            floats: Floats::new(setup.exact_floats),
+            escaped: BTreeSet::new(),
+            allocations: 0,
+            log: vec![],
+            notes: BTreeSet::new(),
+            effects: false,
+            recursed: false,
+            opaque_used: false,
+            unbounded: Unbounded::default(),
+            made: vec![],
+            replay: vec![],
+            cuts: BTreeSet::new(),
+            globals: HashMap::new(),
+            cfgs: HashMap::new(),
+            calls: vec![],
+            blocks_run: 0,
+            choices: "any",
+        }
     }
 
-    fn function(&mut self, f: &'m Function, args: Vec<Val>, st: State) -> Res<Option<(State, Option<Val>)>> {
-        let cfg = match self.cfgs.get(&f.name) {
-            Some(c) => c.clone(),
-            None => {
-                let c = Rc::new(Cfg::new(f)?);
-                self.cfgs.insert(f.name.clone(), c.clone());
-                c
-            }
-        };
+    pub fn nondet(&mut self, width: u32) -> BV {
+        self.nondet_used = true;
+        BV::fresh_const(self.choices, width)
+    }
+
+    pub fn cfg(&mut self, f: &Function) -> Res<Rc<Cfg>> {
+        if let Some(c) = self.cfgs.get(&f.name) {
+            return Ok(c.clone());
+        }
+        let c = Rc::new(Cfg::new(f)?);
+        self.cfgs.insert(f.name.clone(), c.clone());
+        Ok(c)
+    }
+
+    /// Runs from the start of a function until it ends or reaches a cut point.
+    pub fn begin(&mut self, f: &'m Function, args: Vec<Val>) -> Res<Outcome> {
         let mut env = vec![None; f.reg_names.len()];
         for (p, a) in f.params.iter().zip(args) {
             env[p.reg] = Some(a);
         }
-        let first_local = self.objects.len() as u32;
-        let mut run = Run { f, cfg: cfg.clone(), pending: vec![], returns: None, loops: vec![] };
+        self.choices = "any";
+        self.segment(f, 0, Frame { st: State::new(), env })
+    }
+
+    /// Runs from a cut point until the function ends or reaches a cut point again.
+    pub fn resume(&mut self, f: &'m Function, at: usize, fr: Frame) -> Res<Outcome> {
+        self.choices = "cut any";
+        self.segment(f, at, fr)
+    }
+
+    fn segment(&mut self, f: &'m Function, at: usize, fr: Frame) -> Res<Outcome> {
+        self.blocks_run = 0;
+        let run = self.walk(f, at, fr)?;
+        let live = self.cfg(f)?;
+        let mut arrivals = BTreeMap::new();
+        for (cut, frames) in run.arrivals {
+            arrivals.insert(cut, self.merge(&live.live_in[cut], frames)?);
+        }
+        Ok(Outcome {
+            ret: run.returns.map(|(st, v)| {
+                // Returning poison as a plain value means the result is undefined.
+                let bad = match &v {
+                    Some(Val::Agg(_)) | None => ff(),
+                    Some(v) => v.poison(),
+                };
+                (and(&st.path.cond(), &not(&bad)), v, st)
+            }),
+            abort: std::mem::replace(&mut self.aborts, End::never()),
+            diverge: std::mem::replace(&mut self.diverges, End::never()),
+            bound: std::mem::replace(&mut self.bounds, ff()),
+            gave_up: std::mem::take(&mut self.gave_up),
+            accesses: std::mem::take(&mut self.accesses),
+            arrivals,
+        })
+    }
+
+    fn walk(&mut self, f: &'m Function, at: usize, fr: Frame) -> Res<Run<'m>> {
+        let cfg = self.cfg(f)?;
+        let mut run = Run { f, cfg: cfg.clone(), pending: vec![], arrivals: BTreeMap::new(), returns: None, loops: vec![] };
         run.pending.resize_with(f.blocks.len(), Vec::new);
-        run.pending[0].push(Frame { st, env });
+        run.pending[at].push(fr);
         self.calls.push(f.name.clone());
         let done = self.elems(&mut run, &cfg.order);
         self.calls.pop();
-        done?;
+        done.map(|()| run)
+    }
+
+    fn function(&mut self, f: &'m Function, args: Vec<Val>, st: State) -> Res<Option<(State, Option<Val>)>> {
+        let mut env = vec![None; f.reg_names.len()];
+        for (p, a) in f.params.iter().zip(args) {
+            env[p.reg] = Some(a);
+        }
+        let first_local = self.made.len();
+        let run = self.walk(f, 0, Frame { st, env })?;
+        let locals: BTreeSet<u32> = self.made[first_local..].iter().copied().collect();
         Ok(run.returns.map(|(mut st, v)| {
             // Stack slots die with the function; using them later is undefined.
-            st.objects.split_off(&first_local);
+            st.objects.retain(|id, _| !locals.contains(id) || self.objects[*id as usize].kind != Kind::Stack);
             (st, v)
         }))
+    }
+
+    fn merge(&mut self, live: &BTreeSet<Reg>, frames: Vec<Frame>) -> Res<Frame> {
+        let mut frames = frames.into_iter();
+        let mut fr = frames.next().ok_or("nothing to merge")?;
+        for other in frames {
+            let (st, c) = State::join(&fr.st, &other.st, &self.objects);
+            let mut env = vec![None; fr.env.len()];
+            for &r in live {
+                env[r] = match (&fr.env[r], &other.env[r]) {
+                    (Some(x), Some(y)) => Some(Val::ite(&c, y, x)?),
+                    // Defined on one path only: SSA guarantees the other cannot use it.
+                    (x, y) => x.clone().or_else(|| y.clone()),
+                };
+            }
+            fr = Frame { st, env };
+        }
+        Ok(fr)
     }
 
     fn elems(&mut self, run: &mut Run<'m>, elems: &[Elem]) -> Res<()> {
@@ -182,7 +323,12 @@ impl<'m> Exec<'m> {
                 Elem::Loop { head, body, blocks } => {
                     let mut spent = 0;
                     while blocks.iter().any(|&b| !run.pending[b].is_empty()) {
-                        if spent > self.unwind {
+                        if spent > self.setup.unwind {
+                            if run.f.name == self.calls[0] {
+                                self.unbounded.heads.insert(*head);
+                            } else {
+                                self.unbounded.elsewhere = Some(run.f.name.clone());
+                            }
                             for &b in blocks.iter() {
                                 for fr in run.pending[b].drain(..) {
                                     self.bounds = or(&self.bounds, &fr.st.path.cond());
@@ -203,28 +349,19 @@ impl<'m> Exec<'m> {
     }
 
     fn block(&mut self, run: &mut Run<'m>, b: usize) -> Res<()> {
-        let mut incoming = std::mem::take(&mut run.pending[b]).into_iter();
-        let Some(mut fr) = incoming.next() else { return Ok(()) };
+        let incoming = std::mem::take(&mut run.pending[b]);
+        if incoming.is_empty() {
+            return Ok(());
+        }
         self.blocks_run += 1;
         if self.blocks_run > MAX_BLOCKS {
             return Err(format!("function too large to unroll ({MAX_BLOCKS} blocks)"));
         }
-        if Instant::now() > self.deadline {
+        if Instant::now() > self.setup.deadline {
             return Err("out of time while unrolling".into());
         }
-        let live = &run.cfg.live_in[b];
-        for other in incoming {
-            let (st, c) = State::join(&fr.st, &other.st);
-            let mut env = vec![None; fr.env.len()];
-            for &r in live {
-                env[r] = match (&fr.env[r], &other.env[r]) {
-                    (Some(x), Some(y)) => Some(Val::ite(&c, y, x)?),
-                    // Defined on one path only: SSA guarantees the other cannot use it.
-                    (x, y) => x.clone().or_else(|| y.clone()),
-                };
-            }
-            fr = Frame { st, env };
-        }
+        let cfg = run.cfg.clone();
+        let mut fr = self.merge(&cfg.live_in[b], incoming)?;
         let f = run.f;
         for inst in &f.blocks[b].insts {
             if fr.st.path.dead() {
@@ -257,7 +394,12 @@ impl<'m> Exec<'m> {
             let v = self.value(ty, v, env, &mut st)?;
             out[inst.dst.ok_or("phi without a result")?] = Some(v);
         }
-        run.pending[to].push(Frame { st, env: out });
+        let fr = Frame { st, env: out };
+        if self.calls.len() == 1 && self.cuts.contains(&to) {
+            run.arrivals.entry(to).or_default().push(fr);
+        } else {
+            run.pending[to].push(fr);
+        }
         Ok(())
     }
 
@@ -341,7 +483,7 @@ impl<'m> Exec<'m> {
                 run.returns = Some(match run.returns.take() {
                     None => (fr.st.clone(), v),
                     Some((st, old)) => {
-                        let (st, c) = State::join(&st, &fr.st);
+                        let (st, c) = State::join(&st, &fr.st, &self.objects);
                         let v = match (&old, &v) {
                             (Some(x), Some(y)) => Some(Val::ite(&c, y, x)?),
                             _ => None,
@@ -351,17 +493,26 @@ impl<'m> Exec<'m> {
                 });
                 Ok(Next::Stop)
             }
-            Op::Load { ty, ptr, align, noundef, nonnull, range } => {
+            Op::Load { ty, ptr, align, noundef, nonnull, range, .. } => {
                 let p = self.pointer(ptr, fr)?;
                 let n = self.m.store_size(ty)?;
                 let align = align.map_or_else(|| self.m.align_of(ty), Ok)?;
-                let cells = self.read_cells(&mut fr.st, &p, n, align, &tt())?;
+                let mut cells = self.read_cells(&mut fr.st, &p, n, align, &tt())?;
+                if self.is_symbolic(&p) {
+                    // Using heap memory that was never written is undefined.
+                    for c in &mut cells {
+                        if let Cell::Byte { undef, .. } = c {
+                            fr.st.path.push(&not(undef));
+                            *undef = ff();
+                        }
+                    }
+                }
                 let v = self.decode(ty, &cells, *noundef)?;
                 let attrs = Attrs { noundef: *noundef, nonnull: *nonnull, range: range.clone(), ..Attrs::default() };
                 let v = self.promise(&v, &attrs, &mut fr.st)?;
                 set(fr, v)
             }
-            Op::Store { ty, value, ptr, align } => {
+            Op::Store { ty, value, ptr, align, .. } => {
                 let p = self.pointer(ptr, fr)?;
                 let v = self.value(ty, value, &fr.env, &mut fr.st)?;
                 let align = align.map_or_else(|| self.m.align_of(ty), Ok)?;
@@ -379,9 +530,61 @@ impl<'m> Exec<'m> {
                 };
                 let size = self.m.size_of(ty)?.saturating_mul(count);
                 let align = align.map_or_else(|| self.m.align_of(ty), Ok)?;
-                let id = self.new_object(size, align, None)?;
-                fr.st.objects.insert(id, Rc::new(vec![Cell::undef(); size as usize]));
+                if size > MAX_BYTES {
+                    return Err(format!("object of {size} bytes"));
+                }
+                let id = self.new_object(Kind::Stack, u64c(size), align, None);
+                fr.st.objects.insert(id, Content { data: Data::blank(Some(size), false), live: tt() });
                 set(fr, Val::ptr(Ptr::new(Base::Object(id), u64c(0))))
+            }
+            Op::AtomicRmw { op, ptr, ty, value } => {
+                let p = self.pointer(ptr, fr)?;
+                let (n, align) = (self.m.store_size(ty)?, self.m.align_of(ty)?);
+                let cells = self.read_cells(&mut fr.st, &p, n, align, &tt())?;
+                let old = self.decode(ty, &cells, true)?;
+                let v = self.value(ty, value, &fr.env, &mut fr.st)?;
+                let new = match (op, &old, &v) {
+                    (Rmw::Xchg, ..) => v,
+                    (_, Val::Int(x, p), Val::Int(y, q)) => {
+                        let (a, b) = (x.bv(), y.bv());
+                        let min = |c: Bool| ite(&c, &a, &b);
+                        let r = match op {
+                            Rmw::Add => add(&a, &b),
+                            Rmw::Sub => bv2(&a, &b, |a, b| a.bvsub(b)),
+                            Rmw::And => bv2(&a, &b, |a, b| a.bvand(b)),
+                            Rmw::Nand => bv1(&bv2(&a, &b, |a, b| a.bvand(b)), |v| v.bvnot()),
+                            Rmw::Or => bv2(&a, &b, |a, b| a.bvor(b)),
+                            Rmw::Xor => bv2(&a, &b, |a, b| a.bvxor(b)),
+                            Rmw::Max => min(compare(Pred::Sge, x, y)),
+                            Rmw::Min => min(compare(Pred::Sle, x, y)),
+                            Rmw::UMax => min(compare(Pred::Uge, x, y)),
+                            _ => min(compare(Pred::Ule, x, y)),
+                        };
+                        Val::int(r).add_poison(&or(p, q))
+                    }
+                    _ => return Err("atomic operation on this type".into()),
+                };
+                let cells = self.encode(ty, &new)?;
+                self.write_cells(&mut fr.st, &p, &cells, align, &tt())?;
+                self.notes.insert("no other thread interferes".into());
+                set(fr, old)
+            }
+            Op::CmpXchg { ptr, ty, expected, new } => {
+                let p = self.pointer(ptr, fr)?;
+                let (n, align) = (self.m.store_size(ty)?, self.m.align_of(ty)?);
+                let cells = self.read_cells(&mut fr.st, &p, n, align, &tt())?;
+                let old = self.decode(ty, &cells, true)?;
+                let expected = self.value(ty, expected, &fr.env, &mut fr.st)?;
+                let new = self.value(ty, new, &fr.env, &mut fr.st)?;
+                let hit = match (&old, &expected) {
+                    (Val::Int(x, _), Val::Int(y, _)) => x.eq(y),
+                    (Val::Ptr(x), Val::Ptr(y)) => eq_ptr(x, y),
+                    _ => return Err("atomic operation on this type".into()),
+                };
+                let cells = self.encode(ty, &Val::ite(&hit, &new, &old)?)?;
+                self.write_cells(&mut fr.st, &p, &cells, align, &tt())?;
+                self.notes.insert("no other thread interferes".into());
+                set(fr, Val::Agg(vec![old, Val::bool(hit)]))
             }
             Op::Call(call) => match self.call(call, fr)? {
                 Some(Some(v)) => {
@@ -420,6 +623,7 @@ impl<'m> Exec<'m> {
             }
         if a.noundef {
             st.path.push(&not(&v.poison()));
+            v = v.sound();
         }
         Ok(v)
     }
@@ -427,6 +631,9 @@ impl<'m> Exec<'m> {
     /// `None`: control does not come back. `Some(None)`: returned nothing.
     fn call(&mut self, call: &'m Call, fr: &mut Frame) -> Res<Option<Option<Val>>> {
         let Value::Global(name) = &call.callee else { return Err("call through a function pointer".into()) };
+        if self.m.ignored_calls.iter().any(|n| name.contains(n.as_str())) {
+            return Ok(Some(None));
+        }
         if let Some(r) = self.ignorable(name) {
             return Ok(Some(r));
         }
@@ -447,16 +654,23 @@ impl<'m> Exec<'m> {
             if args.len() != f.params.len() {
                 return Err(format!("call to {name} with unexpected arguments"));
             }
-            if let Some(known) = self.proven.get(&f.name)
+            if let Some(known) = self.setup.proven.get(&f.name)
                 && let Some(r) = self.reuse(known, f, &args, &mut fr.st) {
                     return Ok(Some(r));
+                }
+            if f.name == self.calls[0]
+                && let Some(common) = self.setup.summarize {
+                    return self.recursive_call(common, f, &args, &mut fr.st).map(Some);
                 }
             let depth = self.calls.iter().filter(|c| **c == f.name).count();
             // Branching recursion grows exponentially unless dead ends are cut.
             if depth > 1 && !feasible(&fr.st.path.cond()) {
                 return Ok(None);
             }
-            if depth > self.unwind as usize {
+            if depth > self.setup.unwind as usize {
+                if f.name != self.calls[0] {
+                    self.unbounded.elsewhere = Some(f.name.clone());
+                }
                 self.bounds = or(&self.bounds, &fr.st.path.cond());
                 return Ok(None);
             }
@@ -465,19 +679,26 @@ impl<'m> Exec<'m> {
                 v
             }));
         }
+        if let Some(v) = self.allocator(name, call, callee, &args, &mut fr.st)? {
+            return Ok(Some(v));
+        }
         if let Some(r) = self.intrinsic(name, call, &args, &mut fr.st)? {
             return Ok(Some(r));
         }
-        if matches!(name.as_str(), "exit" | "_exit" | "_Exit" | "quick_exit" | "longjmp") {
+        if let Some(r) = self.outside(name, call, &args, &mut fr.st)? {
+            return Ok(Some(r));
+        }
+        if name == "longjmp" {
             return Err(format!("call to {name}"));
         }
         // Panics, `abort` and traps all look the same from outside: the call ends
         // the program abnormally.
-        if call.noreturn || callee.is_some_and(|f| f.noreturn) || name == "llvm.trap" || name == "llvm.ubsantrap" {
-            self.aborts = or(&self.aborts, &fr.st.path.cond());
+        if call.noreturn || callee.is_some_and(|f| f.attrs.noreturn) || name == "llvm.trap" || name == "llvm.ubsantrap" {
+            self.aborts.add(&fr.st, &tt());
             return Ok(None);
         }
-        Err(format!("call to external function {name}"))
+        let pure = callee.is_some_and(|f| f.attrs.pure);
+        self.external(name, pure, call, &args, &mut fr.st).map(Some)
     }
 
     /// Stands in for a function proven equal on both sides: the same unknown
@@ -491,29 +712,51 @@ impl<'m> Exec<'m> {
                 _ => return None,
             }
         }
-        let sorts: Vec<Sort> = bits.iter().map(|b| Sort::bitvector(b.get_size())).collect();
-        let sorts: Vec<&Sort> = sorts.iter().collect();
-        let dyn_args: Vec<&dyn z3::ast::Ast> = bits.iter().map(|b| b as &dyn z3::ast::Ast).collect();
-        let flag = |what: &str| {
-            FuncDecl::new(format!("{what} {common}"), &sorts, &Sort::bool()).apply(&dyn_args).as_bool().unwrap()
-        };
+        let args: Vec<&dyn Ast> = bits.iter().map(|b| b as &dyn Ast).collect();
         let ret = match &f.ret {
             Type::Void => None,
-            Type::Int(w) => {
-                let d = FuncDecl::new(format!("result {common}"), &sorts, &Sort::bitvector(*w));
-                Some(Val::int(d.apply(&dyn_args).as_bv().unwrap()))
-            }
+            Type::Int(w) | Type::Float(w) => Some(Val::int(uf_bv(&format!("result {common}"), &args, *w))),
             _ => return None,
         };
         self.reused.insert(common.clone());
-        if known.total {
-            return Some(ret);
+        if !known.total {
+            self.may_end(common, &args, st);
         }
-        let (aborts, defined) = (flag("aborts"), flag("defined"));
-        st.path.push(&defined);
-        self.aborts = or(&self.aborts, &and(&st.path.cond(), &aborts));
-        st.path.push(&not(&aborts));
         Some(ret)
+    }
+
+    /// The ways a summarised call can fail to return, the same on both sides.
+    fn may_end(&mut self, common: &str, args: &[&dyn Ast], st: &mut State) {
+        let flag = |what: &str| uf_bool(&format!("{what} {common}"), args);
+        st.path.push(&flag("defined"));
+        for (what, abort) in [("aborts", true), ("diverges", false)] {
+            let c = flag(what);
+            if abort { self.aborts.add(st, &c) } else { self.diverges.add(st, &c) }
+            st.path.push(&not(&c));
+        }
+    }
+
+    /// A call of the function being checked to itself. Assuming both sides' calls
+    /// agree is the induction hypothesis, by depth of recursion.
+    fn recursive_call(&mut self, common: &str, f: &Function, args: &[Val], st: &mut State) -> Res<Option<Val>> {
+        self.recursed = true;
+        let mut bits = vec![];
+        for a in args {
+            match a {
+                Val::Int(b, p) if is_false(p) => bits.push(b.bv()),
+                Val::Ptr(p) if is_false(&p.poison) && p.targets.iter().all(|t| matches!(t.base, Base::Caller(_))) => bits.push(self.ptr_to_int(p)),
+                _ => return Err("recursive call with these arguments".into()),
+            }
+        }
+        let args: Vec<&dyn Ast> = bits.iter().map(|b| b as &dyn Ast).collect();
+        let ret = match self.m.resolve(&f.ret) {
+            Type::Void => None,
+            Type::Int(w) | Type::Float(w) => Some(Val::int(uf_bv(&format!("result {common}"), &args, *w))),
+            Type::Ptr => Some(Val::ptr(Ptr::new(Base::Caller(None), uf_bv(&format!("result {common}"), &args, 64)))),
+            _ => return Err("recursive call with this result".into()),
+        };
+        self.may_end(common, &args, st);
+        Ok(ret)
     }
 
     fn global(&mut self, name: &str) -> Res<Val> {
@@ -524,26 +767,39 @@ impl<'m> Exec<'m> {
             return Err("function pointer".into());
         }
         let g = self.m.globals.get(name).ok_or_else(|| format!("unknown global {name}"))?;
-        let init = match &g.init {
-            Some(v) if g.constant => v,
-            _ => return Err(format!("mutable or external global {name}")),
-        };
         let align = g.align.map_or_else(|| self.m.align_of(&g.ty), Ok)?;
         let size = self.m.size_of(&g.ty)?;
+        if size > MAX_BYTES && g.constant {
+            return Err(format!("constant of {size} bytes"));
+        }
+        if !g.constant {
+            let plain = names::plain(name);
+            if self.m.globals.iter().any(|(n, o)| n != name && !o.constant && names::plain(n) == plain) {
+                return Err(format!("several global variables called {plain}"));
+            }
+            let initial = global_contents(&plain, size);
+            let id = self.new_object(Kind::Global(plain), u64c(size), align, Some(initial));
+            self.globals.insert(name.into(), id);
+            self.effects = true;
+            self.notes.insert("pointers from the caller do not point into global variables".into());
+            return Ok(Val::ptr(Ptr::new(Base::Object(id), u64c(0))));
+        }
+        let init = g.init.as_ref().ok_or_else(|| format!("external constant {name}"))?;
         // Register first, so constants may refer to each other.
-        let id = self.new_object(size, align, Some(Rc::new(vec![])))?;
+        let blank = Content { data: Data::blank(Some(0), false), live: tt() };
+        let id = self.new_object(Kind::Constant, u64c(size), align, Some(blank));
         self.globals.insert(name.into(), id);
         let v = self.value(&g.ty, init, &vec![], &mut State::new())?;
         let mut cells = self.encode(&g.ty, &v)?;
         cells.resize(size as usize, Cell::undef());
-        self.objects[id as usize].constant = Some(Rc::new(cells));
+        self.objects[id as usize].initial = Some(Content { data: Data::Cells(Rc::new(cells)), live: tt() });
         Ok(Val::ptr(Ptr::new(Base::Object(id), u64c(0))))
     }
 
     /// Builds a value of any type from a rule for integers and one for pointers.
     fn fill(&mut self, ty: &Type, leaf: &mut dyn FnMut(&mut Self, &Type) -> Res<Val>) -> Res<Val> {
         match self.m.resolve(ty).clone() {
-            t @ (Type::Int(_) | Type::Ptr) => leaf(self, &t),
+            t @ (Type::Int(_) | Type::Float(_) | Type::Ptr) => leaf(self, &t),
             Type::Struct { fields, .. } => {
                 fields.iter().map(|t| self.fill(t, leaf)).collect::<Res<Vec<_>>>().map(Val::Agg)
             }
@@ -557,7 +813,7 @@ impl<'m> Exec<'m> {
     pub fn arbitrary(&mut self, ty: &Type) -> Res<Val> {
         self.fill(ty, &mut |x, t| {
             Ok(match t {
-                Type::Int(w) => Val::int(x.nondet(*w)),
+                Type::Int(w) | Type::Float(w) => Val::int(x.nondet(*w)),
                 _ => Val::ptr(Ptr::new(Base::Caller(None), x.nondet(64))),
             })
         })
@@ -566,7 +822,7 @@ impl<'m> Exec<'m> {
     pub fn value(&mut self, ty: &Type, v: &Value, env: &Env, st: &mut State) -> Res<Val> {
         let zero = |_: &mut Self, t: &Type| {
             Ok(match t {
-                Type::Int(w) => Val::int(BV::from_u64(0, *w)),
+                Type::Int(w) | Type::Float(w) => Val::int(BV::from_u64(0, *w)),
                 _ => Val::ptr(Ptr::null()),
             })
         };
@@ -574,6 +830,14 @@ impl<'m> Exec<'m> {
             Value::Reg(r) => env.get(*r).cloned().flatten().ok_or_else(|| "value used before it is set".into()),
             Value::Int(n) => match self.m.resolve(ty) {
                 Type::Int(w) => constant(n, *w).map(Val::int).ok_or_else(|| format!("integer constant {n}")),
+                t => Err(format!("constant of type {t}")),
+            },
+            Value::Double(b) => match self.m.resolve(ty) {
+                Type::Float(w) => Ok(Val::int(float::constant_bits(*b, *w))),
+                t => Err(format!("constant of type {t}")),
+            },
+            Value::FloatBits(b) => match self.m.resolve(ty) {
+                Type::Float(w) => Ok(Val::int(BV::from_u64(*b, *w))),
                 t => Err(format!("constant of type {t}")),
             },
             Value::Bool(b) => Ok(Val::bool(Bool::from_bool(*b))),
@@ -599,7 +863,34 @@ impl<'m> Exec<'m> {
                 let (Val::Int(x, p), Val::Int(y, q)) = (&a, &b) else {
                     return Err(format!("arithmetic on type {ty}"));
                 };
-                Ok(binary(*op, fl, x, y, q, st).add_poison(&or(p, q)))
+                Ok(self.binary(*op, fl, x, y, q, st).add_poison(&or(p, q)))
+            }
+            Op::FBin(op, fast, ty, a, b) => {
+                let a = self.value(ty, a, env, st)?;
+                let b = self.value(ty, b, env, st)?;
+                let (Val::Int(x, p), Val::Int(y, q)) = (&a, &b) else {
+                    return Err(format!("arithmetic on type {ty}"));
+                };
+                let (x, y) = (x.bv(), y.bv());
+                let r = self.float_binary(*op, &x, &y);
+                let bad = self.fast_poison(fast, &[&x, &y, &r])?;
+                Ok(Val::int(r).add_poison(&or(&bad, &or(p, q))))
+            }
+            Op::FNeg(fast, ty, v) => {
+                let v = self.value(ty, v, env, st)?;
+                let Val::Int(x, p) = &v else { return Err(format!("arithmetic on type {ty}")) };
+                let bad = self.fast_poison(&Fast { loose: false, ..*fast }, &[&x.bv()])?;
+                Ok(Val::int(float::neg(&x.bv())).add_poison(&or(&bad, p)))
+            }
+            Op::Fcmp(pred, fast, ty, a, b) => {
+                let a = self.value(ty, a, env, st)?;
+                let b = self.value(ty, b, env, st)?;
+                let (Val::Int(x, p), Val::Int(y, q)) = (&a, &b) else {
+                    return Err(format!("comparison of type {ty}"));
+                };
+                let (x, y) = (x.bv(), y.bv());
+                let bad = self.fast_poison(&Fast { loose: false, ..*fast }, &[&x, &y])?;
+                Ok(Val::bool(float::compare(*pred, &x, &y)).add_poison(&or(&bad, &or(p, q))))
             }
             Op::Icmp(pred, fl, ty, a, b) => {
                 let a = self.value(ty, a, env, st)?;
@@ -698,7 +989,7 @@ impl<'m> Exec<'m> {
         let to = self.m.resolve(to).clone();
         match (c, v, &to) {
             (Cast::BitCast, Val::Ptr(_), Type::Ptr) => Ok(v.clone()),
-            (Cast::BitCast, Val::Int(b, _), Type::Int(w)) if b.width() == *w => Ok(v.clone()),
+            (Cast::BitCast, Val::Int(b, _), Type::Int(w) | Type::Float(w)) if b.width() == *w => Ok(v.clone()),
             (Cast::PtrToInt, Val::Ptr(p), Type::Int(w)) => {
                 let a = self.ptr_to_int(p);
                 Ok(Val::int(zext(&trunc(&a, *w), *w)).add_poison(&p.poison))
@@ -709,6 +1000,16 @@ impl<'m> Exec<'m> {
                     return Err("integer turned back into a pointer".into());
                 }
                 Ok(Val::ptr(Ptr::new(Base::Caller(None), a)).add_poison(p))
+            }
+            (Cast::FpTrunc | Cast::FpExt, Val::Int(b, p), Type::Float(w)) => Ok(Val::int(self.float_resize(&b.bv(), *w)).add_poison(p)),
+            (Cast::SiToFp | Cast::UiToFp, Val::Int(b, p), Type::Float(w)) => {
+                let x = b.bv();
+                let bad = if fl.nneg { cmp(&x, &BV::from_u64(0, x.get_size()), |a, b| a.bvslt(b)) } else { ff() };
+                Ok(Val::int(self.integer_to_float(&x, c == Cast::SiToFp, *w)).add_poison(&or(p, &bad)))
+            }
+            (Cast::FpToSi | Cast::FpToUi, Val::Int(b, p), Type::Int(w)) => {
+                let (v, fits) = self.float_to_integer(&b.bv(), c == Cast::FpToSi, *w);
+                Ok(Val::int(v).add_poison(&or(p, &not(&fits))))
             }
             (Cast::Trunc, Val::Int(b, p), Type::Int(w)) => {
                 let x = b.bv();
@@ -794,7 +1095,7 @@ impl<'m> Exec<'m> {
             if signed && total.as_u64() != Some(0) {
                 let negative = cmp(&total, &u64c(0), |a, b| a.bvslt(b));
                 wrong = match t.base {
-                    Base::Object(id) if fl.inbounds => ult(&u64c(self.objects[id as usize].size), &off),
+                    Base::Object(id) if fl.inbounds => ult(&self.objects[id as usize].size, &off),
                     _ => ite_bool(&negative, &ule(&t.off, &off), &ult(&off, &t.off)),
                 };
             }
@@ -806,6 +1107,19 @@ impl<'m> Exec<'m> {
         }
         Ok(Val::ptr(Ptr { targets, poison: or(&p.poison, &bad) }))
     }
+}
+
+/// What a global variable holds when the function starts: the same unknown bytes
+/// on both sides.
+pub fn global_contents(name: &str, size: u64) -> Content {
+    let data = if size <= 64 {
+        let byte = |k| Cell::Byte { v: BV::new_const(format!("global {name} byte {k}"), 8), poison: ff(), undef: ff() };
+        Data::Cells(Rc::new((0..size).map(byte).collect()))
+    } else {
+        let data = Array::new_const(format!("global {name}"), &z3::Sort::bitvector(64), &z3::Sort::bitvector(8));
+        Data::Bytes { data, init: flags(true) }
+    };
+    Content { data, live: tt() }
 }
 
 /// Quick check whether a path can be taken at all; `true` when unsure.
@@ -865,102 +1179,137 @@ pub fn unsigned_mul_overflows(a: &BV, b: &BV) -> Bool {
     not(&cmp(a, b, |a, b| a.bvmul_no_overflow(b, false)))
 }
 
-fn binary(op: BinOp, fl: &Flags, x: &Bits, y: &Bits, y_poison: &Bool, st: &mut State) -> Val {
-    if let (Bits::B(a), Bits::B(b)) = (x, y) {
-        match op {
-            BinOp::And => return Val::bool(and(a, b)),
-            BinOp::Or => {
-                let r = Val::bool(or(a, b));
-                return if fl.disjoint { r.add_poison(&and(a, b)) } else { r };
-            }
-            BinOp::Xor => return Val::bool(ite_bool(a, &not(b), b)),
-            _ => {}
+impl Exec<'_> {
+    /// The operands an unknown function stands in for, if this operation gets one.
+    fn stand_in(&mut self, a: &BV, b: &BV, commutes: bool) -> Option<[BV; 2]> {
+        let easy = a.get_size() < 16 || a.as_u64().is_some() || b.as_u64().is_some();
+        if !self.setup.opaque || easy {
+            return None;
+        }
+        self.opaque_used = true;
+        let swap = if commutes { ult(b, a) } else { ff() };
+        Some([ite(&swap, b, a), ite(&swap, a, b)])
+    }
+
+    pub fn product(&mut self, a: &BV, b: &BV) -> BV {
+        match self.stand_in(a, b, true) {
+            Some([x, y]) => uf_bv("product", &[&x, &y], a.get_size()),
+            None => bv2(a, b, |a, b| a.bvmul(b)),
         }
     }
-    let (a, b) = (x.bv(), y.bv());
-    let w = a.get_size();
-    let zero = BV::from_u64(0, w);
-    let mut bad = ff();
-    let mut poison_if = |c: Bool| bad = or(&bad, &c);
-    let r = match op {
-        BinOp::Add => {
-            let r = add(&a, &b);
-            if fl.nsw {
-                poison_if(signed_add_overflows(&a, &b));
-            }
-            if fl.nuw {
-                poison_if(ult(&r, &a));
-            }
-            r
+
+    pub fn product_overflows(&mut self, a: &BV, b: &BV, signed: bool) -> Bool {
+        match self.stand_in(a, b, true) {
+            Some([x, y]) => uf_bool(if signed { "signed product overflows" } else { "product overflows" }, &[&x, &y]),
+            None if signed => signed_mul_overflows(a, b),
+            None => unsigned_mul_overflows(a, b),
         }
-        BinOp::Sub => {
-            if fl.nsw {
-                poison_if(signed_sub_overflows(&a, &b));
-            }
-            if fl.nuw {
-                poison_if(ult(&a, &b));
-            }
-            bv2(&a, &b, |a, b| a.bvsub(b))
+    }
+
+    fn quotient(&mut self, op: BinOp, a: &BV, b: &BV) -> BV {
+        if let Some([x, y]) = self.stand_in(a, b, false) {
+            return uf_bv(&format!("{op:?}"), &[&x, &y], a.get_size());
         }
-        BinOp::Mul => {
-            if fl.nsw {
-                poison_if(signed_mul_overflows(&a, &b));
+        bv2(a, b, |a, b| match op {
+            BinOp::UDiv => a.bvudiv(b),
+            BinOp::SDiv => a.bvsdiv(b),
+            BinOp::URem => a.bvurem(b),
+            _ => a.bvsrem(b),
+        })
+    }
+
+    fn binary(&mut self, op: BinOp, fl: &Flags, x: &Bits, y: &Bits, y_poison: &Bool, st: &mut State) -> Val {
+        if let (Bits::B(a), Bits::B(b)) = (x, y) {
+            match op {
+                BinOp::And => return Val::bool(and(a, b)),
+                BinOp::Or => {
+                    let r = Val::bool(or(a, b));
+                    return if fl.disjoint { r.add_poison(&and(a, b)) } else { r };
+                }
+                BinOp::Xor => return Val::bool(ite_bool(a, &not(b), b)),
+                _ => {}
             }
-            if fl.nuw {
-                poison_if(unsigned_mul_overflows(&a, &b));
-            }
-            bv2(&a, &b, |a, b| a.bvmul(b))
         }
-        BinOp::UDiv | BinOp::SDiv | BinOp::URem | BinOp::SRem => {
-            st.path.push(&not(y_poison));
-            st.path.push(&not(&eq(&b, &zero)));
-            if matches!(op, BinOp::SDiv | BinOp::SRem) {
-                let ones = bv1(&zero, |z| z.bvnot());
-                let min = bv2(&BV::from_u64(1, w), &constant(&(w - 1).to_string(), w).unwrap(), |a, b| a.bvshl(b));
-                st.path.push(&not(&and(&eq(&a, &min), &eq(&b, &ones))));
+        let (a, b) = (x.bv(), y.bv());
+        let w = a.get_size();
+        let zero = BV::from_u64(0, w);
+        let mut bad = ff();
+        let mut poison_if = |c: Bool| bad = or(&bad, &c);
+        let r = match op {
+            BinOp::Add => {
+                let r = add(&a, &b);
+                if fl.nsw {
+                    poison_if(signed_add_overflows(&a, &b));
+                }
+                if fl.nuw {
+                    poison_if(ult(&r, &a));
+                }
+                r
             }
-            if fl.exact {
-                let rem = if op == BinOp::SDiv { bv2(&a, &b, |a, b| a.bvsrem(b)) } else { bv2(&a, &b, |a, b| a.bvurem(b)) };
-                poison_if(not(&eq(&rem, &zero)));
+            BinOp::Sub => {
+                if fl.nsw {
+                    poison_if(signed_sub_overflows(&a, &b));
+                }
+                if fl.nuw {
+                    poison_if(ult(&a, &b));
+                }
+                bv2(&a, &b, |a, b| a.bvsub(b))
             }
-            bv2(&a, &b, |a, b| match op {
-                BinOp::UDiv => a.bvudiv(b),
-                BinOp::SDiv => a.bvsdiv(b),
-                BinOp::URem => a.bvurem(b),
-                _ => a.bvsrem(b),
-            })
-        }
-        BinOp::Shl | BinOp::LShr | BinOp::AShr => {
-            if let Some(width) = constant(&w.to_string(), w).filter(|c| c.as_u64() == Some(w.into())) {
-                poison_if(not(&ult(&b, &width)));
-            } else {
-                // One-bit shifts: the width itself does not fit in the type.
-                poison_if(not(&eq(&b, &zero)));
+            BinOp::Mul => {
+                if fl.nsw {
+                    poison_if(self.product_overflows(&a, &b, true));
+                }
+                if fl.nuw {
+                    poison_if(self.product_overflows(&a, &b, false));
+                }
+                self.product(&a, &b)
             }
-            let r = bv2(&a, &b, |a, b| match op {
-                BinOp::Shl => a.bvshl(b),
-                BinOp::LShr => a.bvlshr(b),
-                _ => a.bvashr(b),
-            });
-            if fl.nuw {
-                poison_if(not(&eq(&bv2(&r, &b, |a, b| a.bvlshr(b)), &a)));
+            BinOp::UDiv | BinOp::SDiv | BinOp::URem | BinOp::SRem => {
+                st.path.push(&not(y_poison));
+                st.path.push(&not(&eq(&b, &zero)));
+                if matches!(op, BinOp::SDiv | BinOp::SRem) {
+                    let ones = bv1(&zero, |z| z.bvnot());
+                    let min = bv2(&BV::from_u64(1, w), &constant(&(w - 1).to_string(), w).unwrap(), |a, b| a.bvshl(b));
+                    st.path.push(&not(&and(&eq(&a, &min), &eq(&b, &ones))));
+                }
+                if fl.exact {
+                    let rem = self.quotient(if op == BinOp::SDiv { BinOp::SRem } else { BinOp::URem }, &a, &b);
+                    poison_if(not(&eq(&rem, &zero)));
+                }
+                self.quotient(op, &a, &b)
             }
-            if fl.nsw {
-                poison_if(not(&eq(&bv2(&r, &b, |a, b| a.bvashr(b)), &a)));
+            BinOp::Shl | BinOp::LShr | BinOp::AShr => {
+                if let Some(width) = constant(&w.to_string(), w).filter(|c| c.as_u64() == Some(w.into())) {
+                    poison_if(not(&ult(&b, &width)));
+                } else {
+                    // One-bit shifts: the width itself does not fit in the type.
+                    poison_if(not(&eq(&b, &zero)));
+                }
+                let r = bv2(&a, &b, |a, b| match op {
+                    BinOp::Shl => a.bvshl(b),
+                    BinOp::LShr => a.bvlshr(b),
+                    _ => a.bvashr(b),
+                });
+                if fl.nuw {
+                    poison_if(not(&eq(&bv2(&r, &b, |a, b| a.bvlshr(b)), &a)));
+                }
+                if fl.nsw {
+                    poison_if(not(&eq(&bv2(&r, &b, |a, b| a.bvashr(b)), &a)));
+                }
+                if fl.exact {
+                    poison_if(not(&eq(&bv2(&r, &b, |a, b| a.bvshl(b)), &a)));
+                }
+                r
             }
-            if fl.exact {
-                poison_if(not(&eq(&bv2(&r, &b, |a, b| a.bvshl(b)), &a)));
+            BinOp::And => bv2(&a, &b, |a, b| a.bvand(b)),
+            BinOp::Or => {
+                if fl.disjoint {
+                    poison_if(not(&eq(&bv2(&a, &b, |a, b| a.bvand(b)), &zero)));
+                }
+                bv2(&a, &b, |a, b| a.bvor(b))
             }
-            r
-        }
-        BinOp::And => bv2(&a, &b, |a, b| a.bvand(b)),
-        BinOp::Or => {
-            if fl.disjoint {
-                poison_if(not(&eq(&bv2(&a, &b, |a, b| a.bvand(b)), &zero)));
-            }
-            bv2(&a, &b, |a, b| a.bvor(b))
-        }
-        BinOp::Xor => bv2(&a, &b, |a, b| a.bvxor(b)),
-    };
-    Val::int(r).add_poison(&bad)
+            BinOp::Xor => bv2(&a, &b, |a, b| a.bvxor(b)),
+        };
+        Val::int(r).add_poison(&bad)
+    }
 }
