@@ -161,7 +161,7 @@ impl Exec<'_> {
         // Ordered float sums start from a given value.
         let start = if let "fadd" | "fmul" = how { all.next().cloned() } else { None };
         let Some(Val::Agg(lanes)) = all.next() else { return Err(refuse()) };
-        if start.is_some() && call.fast.loose {
+        if start.is_some() && (call.fast.loose || call.fast.nsz) {
             return Err("fast-math reduction".into());
         }
         let mut items = start.iter().chain(lanes);

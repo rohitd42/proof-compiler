@@ -9,10 +9,10 @@ use std::rc::Rc;
 use z3::ast::{Array, Ast, BV, Bool};
 use z3::{FuncDecl, Sort};
 
-/// Addresses a caller may legitimately pass. Staying inside a range that user
-/// space can map lets counterexamples be replayed at the very same addresses.
+/// Addresses a caller may legitimately pass: all that Linux gives to programs on
+/// 64-bit x86 and Arm unless they ask for more. Stacks are near the upper end.
 pub const MIN_ADDR: u64 = 0x10000;
-pub const MAX_ADDR: u64 = 1 << 46;
+pub const MAX_ADDR: u64 = 1 << 47;
 /// Largest object or copy that is tracked byte by byte.
 pub const MAX_BYTES: u64 = 1 << 14;
 /// Objects outside code may point to before integers stop being turned into
@@ -280,6 +280,9 @@ pub struct Object {
     pub size: BV,
     pub align: u64,
     pub addr: Option<BV>,
+    /// Others of its kind may have the same address: it no longer exists, or may
+    /// have been merged with an equal one.
+    pub reused: bool,
     /// The address was turned into a number, so numbers may point here.
     pub known: bool,
     /// Contents before anything is written, for objects that exist from the start.
@@ -292,8 +295,26 @@ pub struct Access {
     pub param: Option<usize>,
     pub addr: BV,
     pub size: u64,
+    /// The size, if it is not a constant.
+    pub long: Option<BV>,
     pub write: bool,
 }
+
+impl Access {
+    pub fn len(&self) -> BV {
+        self.long.clone().unwrap_or_else(|| u64c(self.size))
+    }
+}
+
+/// Whether the byte at `at` is written.
+pub fn writes(accesses: &[Access], at: &BV) -> Bool {
+    let one = |a: &Access| and(&a.cond, &ult(&bv2(at, &a.addr, |x, y| x.bvsub(y)), &a.len()));
+    let all: Vec<Bool> = accesses.iter().filter(|a| a.write).map(one).collect();
+    any(&all)
+}
+
+/// Said when one side writes where the other does not, but changes nothing by it.
+pub const WRITABLE: &str = "memory that only one side writes, with what it already held, may also be written";
 
 pub fn valid_byte() -> FuncDecl {
     FuncDecl::new("valid", &[&Sort::bitvector(64)], &Sort::bool())
@@ -332,7 +353,7 @@ impl Exec<'_> {
         });
         let id = again.unwrap_or(self.objects.len() as u32);
         if again.is_none() {
-            self.objects.push(Object { kind, size, align, addr: None, known: false, initial });
+            self.objects.push(Object { kind, size, align, addr: None, reused: false, known: false, initial });
         }
         if local {
             self.made.push(id);
@@ -342,7 +363,7 @@ impl Exec<'_> {
 
     /// The numeric address of an object, invented the first time it matters. Both
     /// sides give their n-th allocation, and globals of the same name, one address.
-    fn object_addr(&mut self, id: u32) -> BV {
+    pub fn object_addr(&mut self, id: u32) -> BV {
         if let Some(a) = &self.objects[id as usize].addr {
             return a.clone();
         }
@@ -355,7 +376,11 @@ impl Exec<'_> {
             Kind::Stack => None,
         };
         let a = match (name, shared) {
-            (Some(n), _) => {
+            (Some(mut n), _) => {
+                let named = |n: &str| BV::new_const(format!("address of {n}"), 64);
+                while self.objects.iter().any(|o| o.addr == Some(named(&n))) {
+                    n += " again";
+                }
                 self.nondet_used |= !n.starts_with("global");
                 BV::new_const(format!("address of {n}"), 64)
             }
@@ -365,10 +390,9 @@ impl Exec<'_> {
             }
             _ => self.nondet(64),
         };
-        for o in &self.objects {
-            // Equal constants may well be one.
-            if let Some(b) = o.addr.as_ref().filter(|b| **b != a) {
-                self.axioms.push(separate((&a, &self.objects[id as usize].size), (b, &o.size)));
+        for (other, o) in self.objects.iter().enumerate() {
+            if let Some(b) = o.addr.as_ref().filter(|_| !self.may_coincide(id, other as u32)) {
+                self.axioms.push(separate((&a, &self.room(id)), (b, &self.room(other as u32))));
             }
         }
         let o = &mut self.objects[id as usize];
@@ -376,6 +400,32 @@ impl Exec<'_> {
         self.axioms.push(aligned(&a, o.align));
         self.axioms.push(and(&ule(&u64c(MIN_ADDR), &a), &ule(&a, &u64c(1 << 62))));
         a
+    }
+
+    /// How many addresses an object takes up. Code and empty allocations have an
+    /// address of their own too.
+    pub fn room(&self, id: u32) -> BV {
+        let o = &self.objects[id as usize];
+        match o.kind {
+            Kind::Function(_) => u64c(1),
+            Kind::Heap(_) => ite(&eq(&o.size, &u64c(0)), &u64c(1), &o.size),
+            _ => o.size.clone(),
+        }
+    }
+
+    /// Whether two objects may be found at the same place.
+    pub fn may_coincide(&self, x: u32, y: u32) -> bool {
+        let [a, b] = [x, y].map(|i| &self.objects[i as usize]);
+        match (&a.kind, &b.kind) {
+            (Kind::Stack, Kind::Stack) | (Kind::Heap(_), Kind::Heap(_)) => a.reused || b.reused,
+            (Kind::Function(_), Kind::Function(_)) => a.reused && b.reused,
+            // Linkers also let a text be the end of a longer one.
+            (Kind::Constant, Kind::Constant) if a.reused && b.reused => match (self.fixed_text(x), self.fixed_text(y)) {
+                (Some(s), Some(t)) => s.ends_with(&t) || t.ends_with(&s),
+                _ => true,
+            },
+            _ => false,
+        }
     }
 
     /// The bytes of a constant without pointers, which identify it on both sides.
@@ -415,10 +465,14 @@ impl Exec<'_> {
         if known.len() > MAX_KNOWN {
             return Err("integer turned back into a pointer".into());
         }
-        for (&id, addr) in known.iter().zip(&addrs) {
-            let off = bv2(a, addr, |a, b| a.bvsub(b));
-            let inside = ule(&off, &self.objects[id as usize].size);
-            out = Ptr::ite(&inside, &Ptr::new(Base::Object(id), off), &out);
+        // The end of one object may be the start of the next, which then counts.
+        for end in [true, false] {
+            for (&id, addr) in known.iter().zip(&addrs) {
+                let off = bv2(a, addr, |a, b| a.bvsub(b));
+                let size = &self.objects[id as usize].size;
+                let here = if end { eq(&off, size) } else { ult(&off, size) };
+                out = Ptr::ite(&here, &Ptr::new(Base::Object(id), off), &out);
+            }
         }
         Ok(out)
     }
@@ -468,7 +522,7 @@ impl Exec<'_> {
         for t in &p.targets {
             if let Base::Caller(param) = t.base {
                 let cond = and(&path, &and(guard, &t.cond));
-                self.accesses.push(Access { cond, param, addr: t.off.clone(), size: n, write });
+                self.accesses.push(Access { cond, param, addr: t.off.clone(), size: n, long: None, write });
             }
         }
         Ok(())
@@ -577,6 +631,7 @@ impl Exec<'_> {
                     }
                 }
                 Base::Object(id) => {
+                    self.changes(id)?;
                     let Some(mut content) = st.content(id, &self.objects) else { continue };
                     match &mut content.data {
                         Data::Cells(obj) => {

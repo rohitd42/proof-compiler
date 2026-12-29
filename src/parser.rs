@@ -412,9 +412,9 @@ impl<'a> Cursor<'a> {
                 "nnan" => f.nnan = true,
                 "ninf" => f.ninf = true,
                 "nsz" => f.nsz = true,
-                "contract" => {}
+                "contract" => f.contract = true,
                 "arcp" | "afn" | "reassoc" => f.loose = true,
-                "fast" => f = Fast { nnan: true, ninf: true, nsz: true, loose: true },
+                "fast" => f = Fast { nnan: true, ninf: true, nsz: true, contract: true, loose: true },
                 _ => break,
             }
             self.pos += 1;
@@ -533,7 +533,13 @@ impl<'a> Cursor<'a> {
     fn order(&self) -> String {
         let known = ["unordered", "monotonic", "acquire", "release", "acq_rel", "seq_cst"];
         let words = self.toks[self.pos.min(self.toks.len())..].iter().filter_map(|t| if let Tok::Word(w) = &t.tok { Some(w.as_str()) } else { None });
-        words.filter(|w| known.contains(w)).collect::<Vec<_>>().join(" ")
+        let mut out = words.filter(|w| known.contains(w)).collect::<Vec<_>>().join(" ");
+        // Only among some threads: `singlethread` merely restrains the compiler.
+        let scope = self.toks.windows(3).find(|t| t[0].tok == Tok::Word("syncscope".into()));
+        if let Some([_, _, Token { tok: Tok::Str(s), .. }]) = scope {
+            out += &format!(" within {}", String::from_utf8_lossy(s));
+        }
+        out
     }
 
     fn op(&mut self) -> Res<Op> {
@@ -560,7 +566,7 @@ impl<'a> Cursor<'a> {
         }
         if let Some(c) = cast_op(w) {
             let fast = self.fast();
-            if fast.loose {
+            if fast != Fast::default() {
                 return Err("fast-math conversion".into());
             }
             let f = self.flags();
@@ -640,7 +646,9 @@ impl<'a> Cursor<'a> {
                 Op::CmpXchg { ptr, ty, expected, new, weak, order: self.order() }
             }
             "select" => {
-                self.fast();
+                if self.fast() != Fast::default() {
+                    return Err("fast-math selection".into());
+                }
                 let c = self.typed()?;
                 self.expect_p(',')?;
                 let a = self.typed()?;
@@ -649,7 +657,9 @@ impl<'a> Cursor<'a> {
             }
             "freeze" => Op::Freeze(self.typed()?),
             "phi" => {
-                self.fast();
+                if self.fast() != Fast::default() {
+                    return Err("fast-math selection".into());
+                }
                 let t = self.ty()?;
                 let mut inc = vec![];
                 loop {
@@ -715,7 +725,14 @@ impl<'a> Cursor<'a> {
                 }
                 Op::Invoke(call, normal, self.label()?)
             }
-            "landingpad" => Op::LandingPad(self.ty()?),
+            "landingpad" => {
+                let ty = self.ty()?;
+                let rest = &self.toks[self.pos..];
+                let word = |t: Option<&Token>, w: &str| t.is_some_and(|t| t.tok == Tok::Word(w.into()));
+                let all = (0..rest.len()).any(|i| word(rest.get(i), "cleanup") || word(rest.get(i), "catch") && word(rest.get(i + 2), "null"));
+                let text = rest.iter().take_while(|t| !matches!(t.tok, Tok::Meta(_))).map(|t| format!("{:?} ", t.tok)).collect();
+                Op::LandingPad(ty, Clauses { text, all })
+            }
             "resume" => Op::Resume,
             "extractelement" => {
                 let v = self.typed()?;
@@ -796,11 +813,10 @@ impl<'a> Cursor<'a> {
     }
 
     fn header(&mut self, groups: &HashMap<String, FnAttrs>) -> Res<Function> {
-        let internal = self
-            .toks
-            .iter()
-            .take_while(|t| !matches!(t.tok, Tok::Global(_)))
-            .any(|t| matches!(&t.tok, Tok::Word(w) if w == "internal" || w == "private"));
+        let before_name = || self.toks.iter().take_while(|t| !matches!(t.tok, Tok::Global(_)));
+        let internal = before_name().any(|t| matches!(&t.tok, Tok::Word(w) if w == "internal" || w == "private"));
+        let no_address = self.toks.iter().any(|t| t.tok == Tok::Word("unnamed_addr".into()));
+        let weak = before_name().any(|t| t.tok == Tok::Word("extern_weak".into()));
         let ret_attrs = self.attrs_until_type()?;
         let ret = self.ty()?;
         let Tok::Global(name) = self.next()? else { return Err("expected a function name".into()) };
@@ -840,6 +856,8 @@ impl<'a> Cursor<'a> {
             blocks: vec![Block { name: unnamed.to_string(), insts: vec![] }],
             reg_names: vec![],
             internal,
+            weak,
+            unnamed: no_address,
         })
     }
 }
@@ -930,13 +948,16 @@ fn attrs_in(toks: &[Token]) -> FnAttrs {
 fn float_value(w: &str) -> Option<Value> {
     let hex = |h: &str| u64::from_str_radix(h, 16).ok();
     if let Some(h) = w.strip_prefix("f0x") {
-        return hex(h).map(Value::FloatBits);
+        return hex(h).map(|b| Value::FloatBits(b.into()));
+    }
+    if let Some(h) = w.strip_prefix("0xH") {
+        return hex(h).map(|b| Value::FloatBits(b.into()));
+    }
+    if let Some(h) = w.strip_prefix("0xK") {
+        return u128::from_str_radix(h, 16).ok().map(Value::FloatBits);
     }
     if let Some(h) = w.strip_prefix("0x") {
         return hex(h).map(Value::Double);
-    }
-    if let Some(h) = w.strip_prefix("0xH") {
-        return hex(h).map(Value::FloatBits);
     }
     float_literal(w).then(|| w.parse::<f64>().ok()).flatten().map(|x| Value::Double(x.to_bits()))
 }
@@ -990,6 +1011,11 @@ pub fn parse_module(text: &str) -> Res<Module> {
     let toks = lex(text)?;
     let stmts = statements(&toks);
     let mut m = Module::default();
+    let elsewhere = match text.split_once("target triple = \"") {
+        Some((_, triple)) => !triple.starts_with("x86_64"),
+        None => cfg!(not(target_arch = "x86_64")),
+    };
+    m.may_fuse = elsewhere || text.contains("+fma");
 
     // Attribute groups and range metadata are defined after their uses.
     let mut groups = HashMap::new();
@@ -1075,16 +1101,20 @@ fn unreadable(name: String, why: String) -> Function {
         }],
         reg_names: vec![],
         internal: false,
+        weak: false,
+        unnamed: false,
     }
 }
 
 fn global(m: &mut Module, name: &str, c: &mut Cursor) {
-    let (mut external, mut internal, mut thread_local) = (false, false, false);
+    let (mut external, mut internal, mut thread_local, mut weak, mut unnamed) = (false, false, false, false, false);
     while let Some(t) = c.peek() {
         c.pos += 1;
         let Tok::Word(w) = t else { continue };
         match w.as_str() {
-            "external" | "extern_weak" => external = true,
+            "external" => external = true,
+            "unnamed_addr" => unnamed = true,
+            "extern_weak" => (external, weak) = (true, true),
             "internal" | "private" => internal = true,
             "thread_local" => {
                 thread_local = true;
@@ -1108,7 +1138,7 @@ fn global(m: &mut Module, name: &str, c: &mut Cursor) {
                     Some(c.value().unwrap_or_else(|e| Value::Unsupported(format!("initialiser ({e})"))))
                 };
                 let align = c.memory_tail().0;
-                m.globals.insert(name.into(), Global { ty, init, constant: w == "constant", align, external, internal, thread_local });
+                m.globals.insert(name.into(), Global { ty, init, constant: w == "constant", align, external, internal, thread_local, weak, unnamed });
                 return;
             }
             _ => c.skip_group(),

@@ -142,7 +142,7 @@ fn op_regs(op: &Op, out: &mut BTreeSet<Reg>) {
         Op::Switch(v, ..) => add(&v.1),
         Op::Ret(Some(v)) => add(&v.1),
         // Phi operands are read on the incoming edge, handled separately.
-        Op::Phi(..) | Op::Fence(_) | Op::LandingPad(_) | Op::Resume | Op::Br(_) | Op::Ret(None) | Op::Unreachable | Op::Nop | Op::Unsupported(_) => {}
+        Op::Phi(..) | Op::Fence(_) | Op::LandingPad(..) | Op::Resume | Op::Br(_) | Op::Ret(None) | Op::Unreachable | Op::Nop | Op::Unsupported(_) => {}
     }
 }
 

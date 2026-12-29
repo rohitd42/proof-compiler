@@ -14,6 +14,11 @@ use tempfile::TempDir;
 const BUILT_IN: &str = include_str!("../languages.toml");
 pub const CONFIG_FILE: &str = "proof-compiler.toml";
 
+/// Functions of the C and C++ runtimes that end the program abnormally.
+const ABORTS: [&str; 9] = [
+    "abort", "__assert_fail", "__assert", "__stack_chk_fail", "__chk_fail", "__fortify_fail", "_ZSt9terminatev", "__cxa_pure_virtual", "__cxa_deleted_virtual",
+];
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Language {
@@ -22,11 +27,10 @@ pub struct Language {
     /// Also compiles in the library functions used.
     pub whole: Option<Vec<String>>,
     pub shared: Option<Vec<String>>,
-    /// Calls to functions whose names contain one of these have no effect.
+    /// Functions that have no effect; see `names::matches` for how they are given.
     #[serde(default)]
     pub ignore: Vec<String>,
-    /// Functions that never return and whose names contain one of these end the
-    /// program.
+    /// Functions that never return and end the program abnormally.
     #[serde(default)]
     pub aborts: Vec<String>,
 }
@@ -108,7 +112,7 @@ fn compile_module(name: &str, language: &Language, command: &[String], file: &Pa
     let bytes = std::fs::read(&ll).with_context(|| format!("{name}: the compiler wrote no output"))?;
     let mut module = parse_module(&String::from_utf8_lossy(&bytes)).map_err(|e| anyhow!("reading the LLVM IR of {}: {e}", file.display()))?;
     module.ignored_calls = language.ignore.clone();
-    module.aborting_calls = language.aborts.clone();
+    module.aborting_calls = ABORTS.iter().map(|n| n.to_string()).chain(language.aborts.iter().cloned()).collect();
     Ok(module)
 }
 

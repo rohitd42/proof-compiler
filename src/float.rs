@@ -7,6 +7,7 @@
 
 use crate::exec::{Exec, Res};
 use crate::ir::{FBin, FPred, Fast};
+use crate::memory::State;
 use crate::sym::*;
 use std::collections::HashMap;
 use z3::ast::{Ast, BV, Bool, Float, RoundingMode};
@@ -19,6 +20,11 @@ pub struct Floats {
     pub used: bool,
     /// Results as numbers, so chained operations skip a trip through bits.
     known: HashMap<BV, Float>,
+    /// Unknowns that stand for bits an operation leaves open: which NaN it gives, or
+    /// which zero.
+    pub open: Vec<BV>,
+    /// Operands those are named after, kept so that their numbers are not reused.
+    operands: Vec<BV>,
 }
 
 impl Floats {
@@ -27,8 +33,34 @@ impl Floats {
     }
 }
 
-fn bits(n: u64, w: u32) -> BV {
-    BV::from_u64(n, w)
+fn bits(n: u128, w: u32) -> BV {
+    match u64::try_from(n) {
+        Ok(n) => BV::from_u64(n, w),
+        Err(_) => constant(&n.to_string(), w).unwrap(),
+    }
+}
+
+/// Width of C's `long double` on x86. Unlike in the other formats, the first bit
+/// of its fraction is spelled out, though the exponent already determines it.
+const EXTENDED: u32 = 80;
+
+/// A number without that extra bit, which makes it an ordinary IEEE format.
+fn ieee(v: &BV) -> BV {
+    if v.get_size() != EXTENDED {
+        return v.clone();
+    }
+    bv2(&bv1(v, |v| v.extract(79, 64)), &bv1(v, |v| v.extract(62, 0)), |high, low| high.concat(low))
+}
+
+/// The same with the extra bit put back.
+fn stored(v: &BV, w: u32) -> BV {
+    if w != EXTENDED {
+        return v.clone();
+    }
+    let normal = not(&eq(&bv1(v, |v| v.extract(77, 63)), &bits(0, 15)));
+    let extra = ite(&normal, &bits(1, 1), &bits(0, 1));
+    let high = bv2(&bv1(v, |v| v.extract(78, 63)), &extra, |high, b| high.concat(b));
+    bv2(&high, &bv1(v, |v| v.extract(62, 0)), |high, low| high.concat(low))
 }
 
 /// Exponent width of a format.
@@ -36,28 +68,32 @@ fn exponent(w: u32) -> u32 {
     match w {
         16 => 5,
         32 => 8,
-        _ => 11,
+        64 => 11,
+        _ => 15,
     }
 }
 
 fn sort(w: u32) -> Sort {
+    let w = if w == EXTENDED { w - 1 } else { w };
     Sort::float(exponent(w), w - exponent(w))
 }
 
-fn inf_bits(w: u32) -> u64 {
+fn inf_bits(w: u32) -> u128 {
     ((1 << exponent(w)) - 1) << (w - 1 - exponent(w))
 }
 
 fn sign_bit(w: u32) -> BV {
-    bits(1 << (w - 1), w)
+    bits(1u128 << (w - 1), w)
 }
 
 pub fn is_nan(v: &BV) -> Bool {
+    let v = &ieee(v);
     let w = v.get_size();
     ult(&bits(inf_bits(w), w), &abs(v))
 }
 
 fn is_inf(v: &BV) -> Bool {
+    let v = &ieee(v);
     eq(&abs(v), &bits(inf_bits(v.get_size()), v.get_size()))
 }
 
@@ -73,10 +109,6 @@ pub fn neg(v: &BV) -> BV {
 fn negative(v: &BV) -> Bool {
     let w = v.get_size();
     eq(&bv1(v, |v| v.extract(w - 1, w - 1)), &bits(1, 1))
-}
-
-fn nan(w: u32) -> BV {
-    bits(inf_bits(w) | 1 << (w - 2 - exponent(w)), w)
 }
 
 /// Same number, or both not a number.
@@ -96,6 +128,7 @@ fn less(a: &BV, b: &BV, split_zeros: bool) -> Bool {
 }
 
 pub fn compare(p: FPred, a: &BV, b: &BV) -> Bool {
+    let (a, b) = (&ieee(a), &ieee(b));
     let unordered = or(&is_nan(a), &is_nan(b));
     let (lt, gt) = (less(a, b, false), less(b, a, false));
     let equal = and(&not(&lt), &not(&gt));
@@ -107,9 +140,9 @@ pub fn compare(p: FPred, a: &BV, b: &BV) -> Bool {
 /// A `double` constant in the format of another type.
 pub fn constant_bits(double: u64, w: u32) -> BV {
     match w {
-        64 => bits(double, 64),
+        64 => bits(double.into(), 64),
         32 => bits((f64::from_bits(double) as f32).to_bits().into(), 32),
-        _ => to_bits(&number(&bits(double, 64)).to_fp_with_rounding_mode(&nearest(), &sort(w)), w).simplify(),
+        _ => stored(&number(&bits(double.into(), 64)).to_fp_with_rounding_mode(&nearest(), &sort(w)).to_ieee_bv(), w).simplify(),
     }
 }
 
@@ -118,6 +151,7 @@ fn nearest() -> RoundingMode {
 }
 
 fn number(v: &BV) -> Float {
+    let v = ieee(v);
     let ctx = Context::thread_local();
     // SAFETY: the context is the one `v` and the sort were made in.
     unsafe {
@@ -136,13 +170,9 @@ fn from_integer(v: &BV, signed: bool, w: u32) -> Float {
     }
 }
 
-fn to_bits(f: &Float, w: u32) -> BV {
-    f.is_nan().ite(&nan(w), &f.to_ieee_bv())
-}
-
 fn power(exp: u32, negative: bool, w: u32) -> Float {
     let v = 2f64.powi(exp as i32) * if negative { -1.0 } else { 1.0 };
-    number(&bits(v.to_bits(), 64)).to_fp_with_rounding_mode(&nearest(), &sort(w))
+    number(&bits(v.to_bits().into(), 64)).to_fp_with_rounding_mode(&nearest(), &sort(w))
 }
 
 /// Functions the C library and LLVM compute with an unspecified last bit.
@@ -156,11 +186,46 @@ impl Exec<'_> {
         self.floats.known.get(v).cloned().unwrap_or_else(|| number(v))
     }
 
+    /// Bits that are not specified. Processors differ in them, so all that is known
+    /// is that the same operation gives the same ones.
+    fn open_bits(&mut self, name: &str, symmetric: bool, args: &[BV], w: u32) -> BV {
+        let ctx = Context::thread_local();
+        // SAFETY: the operands belong to this thread's context.
+        let mut ids: Vec<u32> = args.iter().map(|a| unsafe { z3_sys::Z3_get_ast_id(ctx.get_z3_context(), a.get_z3_ast()) }).collect();
+        if symmetric {
+            ids[..2].sort();
+        }
+        self.floats.operands.extend(args.iter().cloned());
+        let free = BV::new_const(format!("open {name} {w} {ids:?}"), w);
+        if !self.floats.open.contains(&free) {
+            self.floats.open.push(free.clone());
+        }
+        free
+    }
+
+    /// Some NaN, with an open sign and payload.
+    fn some_nan(&mut self, name: &str, symmetric: bool, args: &[BV], w: u32) -> BV {
+        let free = self.open_bits(name, symmetric, args, w);
+        let n = if w == EXTENDED { w - 1 } else { w };
+        // Arithmetic never gives a signalling NaN.
+        let quiet = stored(&bits(inf_bits(n) | 1 << (n - 2 - exponent(n)), n), w);
+        let others = bv1(&stored(&bits(inf_bits(n), n), w), |b| b.bvnot());
+        bv2(&bv2(&free, &others, |a, b| a.bvand(b)), &quiet, |a, b| a.bvor(b))
+    }
+
+    fn result_bits(&mut self, f: &Float, name: &str, symmetric: bool, args: &[BV], w: u32) -> BV {
+        let is_nan = f.is_nan().simplify();
+        if is_false(&is_nan) {
+            return stored(&f.to_ieee_bv(), w);
+        }
+        ite(&is_nan, &self.some_nan(name, symmetric, args, w), &stored(&f.to_ieee_bv(), w))
+    }
+
     fn rounded(&mut self, name: &str, symmetric: bool, args: &[BV], w: u32, exact: impl Fn(&[Float]) -> Float) -> BV {
         let constant = args.iter().all(is_num);
         if constant || self.floats.exact {
             let r = exact(&args.iter().map(|a| self.as_number(a)).collect::<Vec<_>>());
-            let v = to_bits(&r, w);
+            let v = self.result_bits(&r, name, symmetric, args, w);
             if constant {
                 return v.simplify();
             }
@@ -213,7 +278,7 @@ impl Exec<'_> {
     pub fn integer_to_float(&mut self, a: &BV, signed: bool, w: u32) -> BV {
         if is_num(a) || self.floats.exact {
             let r = from_integer(a, signed, w);
-            let v = to_bits(&r, w);
+            let v = stored(&r.to_ieee_bv(), w);
             if is_num(a) {
                 return v.simplify();
             }
@@ -238,6 +303,7 @@ impl Exec<'_> {
         let x = self.as_number(a);
         let r = x.round_to_integral_with_rounding_mode(&zero);
         let from = a.get_size();
+        let a = &ieee(a);
         let (low, high) = if signed { (power(w - 1, true, from), power(w - 1, false, from)) } else { (power(0, false, from), power(w, false, from)) };
         let low_ok = if signed { r.ge(low) } else { Bool::or(&[r.is_zero(), r.ge(low)]) };
         let fits = Bool::and(&[&not(&is_nan(a)), &low_ok, &r.lt(high)]);
@@ -260,13 +326,29 @@ impl Exec<'_> {
         } else {
             (zero.clone(), ones)
         };
-        let clamped = ite(&is_nan(a), &zero, &ite(&negative(a), &min, &max));
+        let clamped = ite(&is_nan(a), &zero, &ite(&negative(&ieee(a)), &min, &max));
         ite(&fits, &v, &clamped)
+    }
+
+    /// Notes that a `long double` used on this path is stored the way processors
+    /// store them.
+    pub fn well_formed(&mut self, v: &Val, st: &State) {
+        match v {
+            Val::Int(b, _) if b.width() == EXTENDED => {
+                let v = b.bv();
+                if !is_num(&v) && !self.floats.known.contains_key(&v) {
+                    self.axioms.push(implies(&st.path.cond(), &eq(&v, &stored(&ieee(&v), EXTENDED))));
+                    self.notes.insert("every long double is stored in its usual form".into());
+                }
+            }
+            Val::Agg(vs) => vs.iter().for_each(|v| self.well_formed(v, st)),
+            _ => {}
+        }
     }
 
     /// Poison caused by breaking a fast-math promise.
     pub fn fast_poison(&self, f: &Fast, values: &[&BV]) -> Res<Bool> {
-        if f.loose {
+        if f.loose || f.nsz || f.contract && self.m.may_fuse {
             return Err("fast-math arithmetic".into());
         }
         let mut bad = ff();
@@ -281,8 +363,9 @@ impl Exec<'_> {
         Ok(bad)
     }
 
-    /// Math functions, under their C or LLVM name. `None` if it is not one.
-    pub fn math(&mut self, name: &str, args: &[BV]) -> Option<BV> {
+    /// Math functions, under their C or LLVM name. `None` if it is not one. With
+    /// `any_zero`, the sign of a zero result is open.
+    pub fn math(&mut self, name: &str, args: &[BV], any_zero: bool) -> Option<BV> {
         let a = args.first()?;
         let w = a.get_size();
         if !matches!(w, 16 | 32 | 64) {
@@ -312,7 +395,8 @@ impl Exec<'_> {
             return Some(self.approximate(name, args));
         }
         let b = args.get(1).filter(|b| b.get_size() == w)?;
-        let quiet = |v: &BV| ite(&is_nan(v), &nan(w), v);
+        let neither = name.contains("min") || name.contains("max");
+        let some = if neither { self.some_nan(name, true, &[a.clone(), b.clone()], w) } else { a.clone() };
         Some(match name {
             "copysign" => {
                 let sign = bv2(b, &sign_bit(w), |a, b| a.bvand(b));
@@ -321,11 +405,21 @@ impl Exec<'_> {
             "fmin" | "minnum" | "minimumnum" | "fmax" | "maxnum" | "maximumnum" | "minimum" | "maximum" => {
                 let low = name.contains("min");
                 let a_wins = if low { less(a, b, true) } else { less(b, a, true) };
-                let r = ite(&a_wins, a, b);
+                let mut r = ite(&a_wins, a, b);
+                if any_zero || matches!(name, "fmin" | "minnum" | "fmax" | "maxnum") {
+                    let zero = bits(0, w);
+                    let zeros = and(&eq(&abs(a), &zero), &eq(&abs(b), &zero));
+                    if !is_false(&zeros) {
+                        // It depends on the order of the operands in practice.
+                        let pick = self.open_bits(if low { "least zero" } else { "greatest zero" }, false, &[a.clone(), b.clone()], 1);
+                        let other = ite(&a_wins, b, a);
+                        r = ite(&and(&zeros, &eq(&pick, &bits(1, 1))), &other, &r);
+                    }
+                }
                 if matches!(name, "minimum" | "maximum") {
-                    ite(&or(&is_nan(a), &is_nan(b)), &nan(w), &r)
+                    ite(&or(&is_nan(a), &is_nan(b)), &some, &r)
                 } else {
-                    ite(&is_nan(a), &quiet(b), &ite(&is_nan(b), a, &r))
+                    ite(&is_nan(a), &ite(&is_nan(b), &some, b), &ite(&is_nan(b), a, &r))
                 }
             }
             "fma" => {
@@ -335,7 +429,10 @@ impl Exec<'_> {
                 })
             }
             "fmuladd" => {
-                // The compiler may fuse this or not; without the instruction it does not.
+                // The compiler may fuse this if the processor can.
+                if self.m.may_fuse {
+                    return None;
+                }
                 let p = self.float_binary(FBin::Mul, a, b);
                 self.float_binary(FBin::Add, &p, args.get(2)?)
             }
@@ -345,10 +442,11 @@ impl Exec<'_> {
 
     /// `llvm.is.fpclass`: which of ten classes, chosen by a bit mask, `v` is in.
     pub fn float_class(&self, v: &BV, mask: u64) -> Bool {
+        let v = &ieee(v);
         let w = v.get_size();
         let (mag, minus) = (abs(v), negative(v));
         let inf = inf_bits(w);
-        let hidden = 1u64 << (w - 1 - exponent(w));
+        let hidden = 1u128 << (w - 1 - exponent(w));
         let quiet_from = bits(inf | hidden >> 1, w);
         let subnormal = and(&ult(&bits(0, w), &mag), &ult(&mag, &bits(hidden, w)));
         let normal = and(&ule(&bits(hidden, w), &mag), &ult(&mag, &bits(inf, w)));

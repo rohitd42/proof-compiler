@@ -153,7 +153,7 @@ fn check(args: &CheckArgs) -> Result<u8> {
 fn render(name: &str, r: &Report, labels: &[String; 2]) -> String {
     let mut out = match &r.verdict {
         Verdict::Proved => format!("PROVED          {name}\n"),
-        Verdict::ProvedUpTo(n) => format!("PROVED UP TO {n:<2} {name}  (inputs needing at most {n} iterations of each loop)\n"),
+        Verdict::ProvedUpTo(n) => format!("PROVED UP TO {n:<2} {name}  (inputs needing at most {n} iterations of each loop; long copies and texts count as loops)\n"),
         Verdict::Unknown(why) => {
             // Code from a compiled library is only visible once it is inlined.
             let hint = if why.contains("external function _") { "; a higher --opt-level may help" } else { "" };

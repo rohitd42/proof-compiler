@@ -6,9 +6,12 @@
 #         slower, so only run when a proof needs to look inside one
 # shared  optional: compiles {input} to a shared library at {output}, used to
 #         confirm differences by running them
-# ignore  optional: calls to functions whose names contain one of these do nothing
-# aborts  optional: functions that never return and whose names contain one of
-#         these end the program, whatever they do on the way
+# ignore  optional: functions that do nothing
+# aborts  optional: functions that never return and end the program abnormally,
+#         whatever they do on the way; panics, in short. Not ones like exit, where
+#         it matters how they are called. C's abort is always one of them.
+#         Both lists hold whole names, in which * stands for any text. Rust
+#         functions go by their path.
 # {opt}   optimisation level from --opt-level
 #
 # Vectorising and unrolling are off because they only make proofs slower.
@@ -18,8 +21,13 @@ extensions = ["rs"]
 ir = ["rustc", "--edition=2021", "--crate-type=lib", "--crate-name=input", "--emit=llvm-ir", "-Copt-level={opt}", "-Coverflow-checks=on", "-Cpanic=abort", "-Ccodegen-units=1", "-Cno-vectorize-loops", "-Cno-vectorize-slp", "-Cllvm-args=-unroll-runtime=false", "-Awarnings", "{input}", "-o", "{output}"]
 whole = ["rustc", "--edition=2021", "--crate-type=cdylib", "--crate-name=input", "--emit=llvm-ir={output},link={output}.so", "-Clto=fat", "-Copt-level={opt}", "-Coverflow-checks=on", "-Cpanic=abort", "-Ccodegen-units=1", "-Cno-vectorize-loops", "-Cno-vectorize-slp", "-Cllvm-args=-unroll-runtime=false", "-Awarnings", "{input}"]
 shared = ["rustc", "--edition=2021", "--crate-type=cdylib", "-Crelro-level=partial", "--crate-name=input", "-Copt-level={opt}", "-Coverflow-checks=on", "-Cpanic=abort", "-Ccodegen-units=1", "-Awarnings", "{input}", "-o", "{output}"]
-ignore = ["__rust_no_alloc_shim_is_unstable"]
-aborts = ["9panicking", "handle_error", "handle_alloc_error"]
+ignore = ["__rust_no_alloc_shim_is_unstable*", "__rustc::__rust_no_alloc_shim_is_unstable*"]
+aborts = [
+    "core::panicking::*", "std::panicking::*", "std::process::abort", "core::option::unwrap_failed", "core::option::expect_failed",
+    "core::result::unwrap_failed", "core::slice::index::*", "core::slice::copy_from_slice_impl::*", "core::str::slice_error_fail*",
+    "core::cell::panic_already*", "core::num::*", "core::wtf8::*", "alloc::raw_vec::*", "alloc::alloc::handle_alloc_error",
+    "alloc::sync::panic_arc_overflow", "<alloc::vec::Vec<*>>::*::assert_failed",
+]
 
 [language.c]
 extensions = ["c"]
@@ -35,3 +43,11 @@ shared = ["clang++", "-shared", "-fPIC", "-O{opt}", "-ffp-contract=off", "-fno-e
 extensions = ["ll"]
 ir = ["cp", "{input}", "{output}"]
 shared = ["clang", "-shared", "-fPIC", "-O0", "-w", "-x", "ir", "{input}", "-o", "{output}", "-lm"]
+# Might come from any of the above.
+ignore = ["__rust_no_alloc_shim_is_unstable*", "__rustc::__rust_no_alloc_shim_is_unstable*"]
+aborts = [
+    "core::panicking::*", "std::panicking::*", "std::process::abort", "core::option::unwrap_failed", "core::option::expect_failed",
+    "core::result::unwrap_failed", "core::slice::index::*", "core::slice::copy_from_slice_impl::*", "core::str::slice_error_fail*",
+    "core::cell::panic_already*", "core::num::*", "core::wtf8::*", "alloc::raw_vec::*", "alloc::alloc::handle_alloc_error",
+    "alloc::sync::panic_arc_overflow", "<alloc::vec::Vec<*>>::*::assert_failed",
+]

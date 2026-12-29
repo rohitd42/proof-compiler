@@ -14,7 +14,7 @@
 use crate::affine::{Ring, equations};
 use crate::cfg::Cfg;
 use crate::compare::{Compared, whole};
-use crate::equiv::apart;
+use crate::equiv::{apart, overlap_note};
 use crate::exec::*;
 use crate::ir::{Function, Module};
 use crate::memory::*;
@@ -60,6 +60,8 @@ pub struct Done {
     /// Assumptions made, in words.
     pub notes: BTreeSet<String>,
     pub reused: BTreeSet<String>,
+    /// Global variables that either side uses.
+    pub globals: BTreeSet<String>,
     /// Neither side touches memory or anything else outside itself.
     pub pure: bool,
 }
@@ -68,6 +70,7 @@ pub struct Task<'a> {
     pub funcs: [&'a Function; 2],
     pub modules: [&'a Module; 2],
     pub setups: [Setup<'a>; 2],
+    pub labels: [&'a str; 2],
     pub args: &'a [Val],
     pub pre: Bool,
     /// The loops that did not finish within the bound.
@@ -174,6 +177,7 @@ fn backwards(t: &Task) -> Result<Done, Failed> {
         funcs,
         modules: t.modules,
         setups: t.setups,
+        labels: t.labels,
         args: t.args,
         pre: t.pre.clone(),
         heads: [0, 1].map(|i| heads[i].iter().copied().collect()),
@@ -288,6 +292,8 @@ struct Attempt<'t, 'a> {
     questions: usize,
     wrote: bool,
     touched: bool,
+    /// Promises about overlap that were relied on, in words.
+    apart: BTreeSet<String>,
     style: Style,
     mirror: Option<mirror::Mirror>,
     deadline: Instant,
@@ -542,7 +548,7 @@ impl<'t, 'a> Attempt<'t, 'a> {
         }
         let points = at.iter().map(|_| Point::default()).collect();
         let ratio = vec![[1, 1]; at.len()];
-        Attempt { t, cfgs, at, ratio, missing: None, x, points, segments: BTreeMap::new(), made: BTreeMap::new(), questions: 0, wrote: false, touched: false, style, mirror: None, deadline: t.deadline }
+        Attempt { t, cfgs, at, ratio, missing: None, x, points, segments: BTreeMap::new(), made: BTreeMap::new(), questions: 0, wrote: false, touched: false, apart: BTreeSet::new(), style, mirror: None, deadline: t.deadline }
     }
 
     fn start(&self) -> usize {
@@ -606,10 +612,35 @@ impl<'t, 'a> Attempt<'t, 'a> {
                 return Err((3, "recursion with side effects".into()));
             }
         }
+        let mut notes: BTreeSet<String> = self.x.iter().flat_map(|x| x.notes.iter().cloned()).collect();
+        notes.append(&mut self.apart);
+        if self.wrote && self.writes_differ() {
+            notes.insert(WRITABLE.into());
+        }
         Ok(Done {
-            notes: self.x.iter().flat_map(|x| x.notes.iter().cloned()).collect(),
+            notes,
             reused: self.x.iter().flat_map(|x| x.reused.iter().cloned()).collect(),
+            globals: self.x.iter().flat_map(|x| x.mentioned.iter().cloned()).collect(),
             pure: !self.touched && self.x.iter().all(|x| !x.effects && x.allocations == 0 && !x.nondet_used),
+        })
+    }
+
+    /// The condition for promises about overlap to be kept, which goes on record.
+    fn keep_apart(&mut self, side: usize, out: &Outcome) -> Res<Bool> {
+        let (cond, names) = apart(self.t.funcs[side], &out.accesses)?;
+        self.apart.extend(names.iter().map(|n| overlap_note(n, self.t.labels[side])));
+        Ok(cond)
+    }
+
+    /// Whether, as far as is known, one side writes where the other does not.
+    fn writes_differ(&self) -> bool {
+        let at = BV::new_const("written", 64);
+        self.segments.iter().any(|(&from, seg)| {
+            let [a, b] = [0, 1].map(|i| writes(&seg.out[i].accesses, &at));
+            let mut conds = self.assumptions(from);
+            conds.push(or(&and(&a, &not(&b)), &and(&b, &not(&a))));
+            let soon = self.deadline.min(Instant::now() + Duration::from_secs(1));
+            ask(soon, Some("QF_AUFBV"), &conds.iter().collect::<Vec<_>>()).0 != SatResult::Unsat
         })
     }
 
@@ -636,7 +667,7 @@ impl<'t, 'a> Attempt<'t, 'a> {
                 let out = self.mirrored(from, frame)?;
                 self.touched |= !out.accesses.is_empty();
                 self.wrote |= out.accesses.iter().any(|a| a.write);
-                apart_all = and(&apart_all, &apart(f, &out.accesses)?.0);
+                apart_all = and(&apart_all, &self.keep_apart(i, &out)?);
                 outs.push(out);
                 continue;
             }
@@ -670,7 +701,7 @@ impl<'t, 'a> Attempt<'t, 'a> {
                 // What it does counts once, when it does it.
                 self.touched |= !out.accesses.is_empty();
                 self.wrote |= out.accesses.iter().any(|a| a.write);
-                apart_all = and(&apart_all, &apart(f, &out.accesses)?.0);
+                apart_all = and(&apart_all, &self.keep_apart(i, &out)?);
                 outs.push(out);
                 continue;
             }
@@ -694,7 +725,7 @@ impl<'t, 'a> Attempt<'t, 'a> {
             }
             self.touched |= !out.accesses.is_empty();
             self.wrote |= out.accesses.iter().any(|a| a.write);
-            apart_all = and(&apart_all, &apart(f, &out.accesses)?.0);
+            apart_all = and(&apart_all, &self.keep_apart(i, &out)?);
             outs.push(out);
         }
         let b = outs.pop().unwrap();

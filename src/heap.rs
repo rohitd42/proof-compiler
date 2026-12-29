@@ -80,7 +80,15 @@ impl Exec<'_> {
             Action::Realloc { size } => {
                 let p = pointer()?;
                 let n = number(size, st)?;
-                Some(self.reallocate(&p, n, st)?)
+                let new = self.reallocate(&p, n.clone(), st)?;
+                if name != "realloc" {
+                    return Ok(Some(Some(new)));
+                }
+                // The C library takes this as a request to free, unless there is
+                // nothing to free.
+                let some = not(&any(p.targets.iter().filter(|t| matches!(t.base, Base::Caller(_))).map(|t| &t.cond)));
+                let gone = and(&eq(&n, &u64c(0)), &some);
+                Some(Val::ite(&gone, &Val::ptr(Ptr::null()), &new)?)
             }
         }))
     }
@@ -107,6 +115,7 @@ impl Exec<'_> {
                     };
                     st.path.push(&implies(&t.cond, &and(&content.live, &eq(&t.off, &u64c(0)))));
                     content.live = and(&content.live, &not(&t.cond));
+                    self.objects[id as usize].reused = true;
                     st.objects.insert(id, content);
                 }
                 Base::Caller(_) => {
@@ -117,7 +126,7 @@ impl Exec<'_> {
                     self.effects = true;
                     self.outside = true;
                     let cond = and(&st.path.cond(), &real);
-                    self.log.push(Event { cond, what: "frees".into(), args: vec![t.off.clone()] });
+                    self.log.push(Event { cond, guard: real.clone(), what: "frees".into(), args: vec![t.off.clone()] });
                     let start = uf_bool("start of heap block", &[&t.off]);
                     st.path.push(&implies(&real, &and(&start, &not(&st.freed_at(&t.off)))));
                     let old = st.freed.clone().unwrap_or_else(|| flags(false));
@@ -170,6 +179,7 @@ impl Exec<'_> {
                     };
                     data = join_data(&t.cond, &copy, &data)?;
                     old.live = and(&old.live, &not(&and(&t.cond, &ok)));
+                    self.objects[id as usize].reused = true;
                     st.objects.insert(id, old);
                 }
             }
@@ -177,10 +187,10 @@ impl Exec<'_> {
         Ok(self.allocate(size, 16, &tt(), data, st))
     }
 
-    fn as_arrays(&mut self, d: Data) -> Res<Data> {
+    pub fn as_arrays(&mut self, d: Data) -> Res<Data> {
         let Data::Cells(cells) = &d else { return Ok(d) };
-        if cells.len() > 256 {
-            return Err("resizing this allocation".into());
+        if cells.len() > MAX_CELLS as usize {
+            return Err("an object of this size".into());
         }
         let Data::Bytes { mut data, mut init } = Data::blank(None, false) else { unreachable!() };
         for (k, c) in cells.iter().enumerate() {

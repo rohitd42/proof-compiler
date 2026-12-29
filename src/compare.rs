@@ -217,16 +217,22 @@ impl Compared {
             x.objects.iter().filter_map(|o| if let Kind::Global(n) = &o.kind { Some(n.clone()) } else { None }).collect()
         };
         for name in &used(&x[0]) | &used(&x[1]) {
-            let find = |x: &Exec, st: &State| -> Res<Option<(Data, u64)>> {
+            let find = |x: &mut Exec, st: &State| -> Res<Option<(Data, u64)>> {
                 let id = x.objects.iter().position(|o| o.kind == Kind::Global(name.clone()));
                 if let Some(id) = id {
                     let c = st.content(id as u32, &x.objects).ok_or("global variable")?;
                     return Ok(Some((c.data, x.objects[id].size.as_u64().unwrap_or(0))));
                 }
-                let g = x.m.globals.iter().find(|(n, g)| !g.constant && names::plain(n) == name);
-                g.map(|(_, g)| x.m.size_of(&g.ty).map(|n| (global_contents(&name, n).data, n))).transpose()
+                let g = x.m.globals.iter().find(|(n, g)| !g.constant && x.m.plain_name(n) == name);
+                let Some((n, g)) = g else { return Ok(None) };
+                let (own, size) = (n.clone(), x.m.size_of(&g.ty)?);
+                if x.setup.fresh.contains(&name) {
+                    let id = x.global_object(&own)?;
+                    return Ok(st.content(id, &x.objects).map(|c| (c.data, size)));
+                }
+                Ok(Some((global_contents(&name, size).data, size)))
             };
-            let (ga, gb) = (find(&x[0], a)?, find(&x[1], b)?);
+            let (ga, gb) = (find(&mut x[0], a)?, find(&mut x[1], b)?);
             match (ga, gb) {
                 (Some((c, n)), Some((d, m))) if n == m => {
                     if c != d {
@@ -236,7 +242,9 @@ impl Compared {
                 }
                 (Some(_), Some(_)) => return Err(format!("global variable {name} has different sizes")),
                 // Streams the C library owns need not be declared by both.
-                _ if ["stdin", "stdout", "stderr"].contains(&name.as_str()) => {}
+                _ if names::is_stream(&name) => {}
+                // Only other code can have changed it, which is the same for both.
+                _ if !x.iter().any(|x| x.changed_alone.contains(&name)) => {}
                 // Private to one side: harmless as long as it stays as it was.
                 (Some((d, n)), None) | (None, Some((d, n))) => {
                     let mut change = Compared::new();

@@ -250,3 +250,93 @@ fn other_threads_are_ignored_only_on_request() {
     assert_eq!(alone["different_publish"].verdict, Verdict::Proved);
     assert!(alone["different_publish"].assumptions.iter().any(|a| a.contains("other thread")));
 }
+
+/// Checks two files against each other: `different` functions must not be proven,
+/// and `same` ones must be.
+fn audited(a: &str, b: &str, opt: &str, count: usize) -> BTreeMap<String, Report> {
+    let [a, b] = [a, b].map(|f| compile(&format!("pairs/{f}"), opt));
+    let _turn = turn();
+    let reports = check_programs(&a, &b, &Options { timeout: std::time::Duration::from_secs(10), ..options() });
+    let mut wrong = vec![];
+    for (name, r) in &reports {
+        let fine = match name.split('_').next().unwrap() {
+            // What differs in these is only seen with long copies.
+            "different" if name.ends_with("overlap") || name.ends_with("order_of_bytes") => r.verdict != Verdict::Proved,
+            "different" => !proven(&r.verdict),
+            "bounded" => matches!(r.verdict, Verdict::ProvedUpTo(_)),
+            _ => r.verdict == Verdict::Proved,
+        };
+        if !fine {
+            wrong.push(format!("{name}: {:?} {:?}", r.verdict, r.limit));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong\n{}", wrong.len(), wrong.join("\n"));
+    assert_eq!(reports.len(), count);
+    reports
+}
+
+fn is_different(r: &Report) -> bool {
+    matches!(r.verdict, Verdict::Different(_))
+}
+
+/// An audit of the checker found these; see the comments in the files.
+#[test]
+fn audited_c() {
+    let reports = audited("audit_a.c", "audit_b.c", "1", 41);
+    for name in ["exit_code", "quick_exit", "death", "count", "high_address", "start"] {
+        let name = format!("different_{name}");
+        assert!(is_different(&reports[&name]), "{name}: {:?}", reports[&name].verdict);
+    }
+    let Verdict::Unknown(why) = &reports["different_fence"].verdict else { panic!("only another thread can tell") };
+    assert!(why.contains("--single-thread"), "{why}");
+    let says = |name: &str, what: &str| reports[name].assumptions.iter().any(|a| a.contains(what));
+    assert!(says("noted_same_value", "may also be written"));
+    assert!(!says("silent_same_value", "may also be written"));
+    assert!(reports["noted_overlap"].by_induction && says("noted_overlap", "a and b do not overlap"));
+}
+
+#[test]
+fn audited_rust() {
+    let reports = audited("audit_a.rs", "audit_b.rs", "1", 8);
+    for name in ["different_exit", "different_own_handler", "different_plus"] {
+        assert!(is_different(&reports[name]), "{name}: {:?}", reports[name].verdict);
+    }
+}
+
+#[test]
+fn audited_exceptions() {
+    audited("caught_a.ll", "caught_b.ll", "1", 8);
+}
+
+#[test]
+fn audited_numbers() {
+    // Whether a run confirms the differences depends on the inputs the solver picks.
+    for opt in ["0", "1"] {
+        audited("numbers_a.c", "numbers_b.c", opt, 6);
+    }
+}
+
+/// Results that the compiler may still choose, for a processor that can fuse.
+#[test]
+fn audited_flags() {
+    audited("flags_a.ll", "flags_b.ll", "1", 5);
+}
+
+/// Separate things can still have the same address, one after the other or merged.
+#[test]
+fn audited_addresses() {
+    let reports = audited("addresses_a.c", "addresses_b.c", "0", 7);
+    for name in ["different_reused_heap", "different_loop_heap", "different_loop_leak"] {
+        assert!(is_different(&reports[name]), "{name}: {:?}", reports[name].verdict);
+    }
+    audited("addresses_a.ll", "addresses_b.ll", "1", 7);
+}
+
+#[test]
+fn endless_time_limit() {
+    let [a, b] = ["pairs/equal.rs", "pairs/equal.c"].map(|f| compile(f, "1"));
+    let pair = vec![("average".to_string(), "average".to_string())];
+    let _turn = turn();
+    let r = check_pairs(&a, &b, pair, &Options { timeout: std::time::Duration::from_secs(u64::MAX), ..options() });
+    assert_eq!(r["average"].verdict, Verdict::Proved);
+}

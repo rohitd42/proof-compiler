@@ -5,7 +5,7 @@ use crate::exec::{Exec, Known, Outcome, Res, Setup, Unbounded, in_range};
 use crate::float;
 use crate::induct;
 use crate::ir::*;
-use crate::memory::{Access, Cell, Data, Kind, State, aligned, valid_range};
+use crate::memory::{Access, Cell, Data, Kind, State, WRITABLE, aligned, valid_range, writes};
 use crate::names;
 use crate::replay::{self, Input, Native};
 use crate::solver::ask;
@@ -40,6 +40,8 @@ const SHALLOW_UNWIND: u32 = 2;
 const FIRST_LOOK: Duration = Duration::from_secs(2);
 /// Extra time for a question that is almost always easy.
 const SPARE: Duration = Duration::from_secs(1);
+/// Longer limits than this are the same as none, and would overflow the clock.
+const FOREVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 impl Default for Options {
     fn default() -> Self {
@@ -110,8 +112,8 @@ pub struct Proven {
 pub fn check(a: Side, b: Side, proven: &Proven, opts: &Options) -> Report {
     let externals = &undefined_functions(a.module) & &undefined_functions(b.module);
     let globals = &changeable(a.module) & &changeable(b.module);
-    let exceptions = [&a, &b].iter().any(|s| catches(s.module, s.function));
-    let mut c = Checker { a, b, proven, opts, externals, globals, exceptions, alone: false, synced: std::cell::Cell::new(false), slow: std::cell::Cell::new(false), deadline: Instant::now() + opts.timeout };
+    let opts = &Options { timeout: opts.timeout.min(FOREVER), ..opts.clone() };
+    let mut c = Checker { a, b, proven, opts, externals, globals, fresh: BTreeSet::new(), mentioned: Default::default(), alone: false, synced: std::cell::Cell::new(false), slow: std::cell::Cell::new(false), deadline: Instant::now() + opts.timeout };
     c.alone = opts.single_thread;
     let report = c.run();
     if c.alone || !c.synced.get() || matches!(report.verdict, Verdict::Proved) {
@@ -130,7 +132,69 @@ pub fn check(a: Side, b: Side, proven: &Proven, opts: &Options) -> Report {
 }
 
 impl Checker<'_> {
-    fn run(&self) -> Report {
+    fn run(&mut self) -> Report {
+        self.fresh.clear();
+        let mut report = self.attempt();
+        // Between calls a variable can hold anything, and holds the same on both
+        // sides as long as every function treats it the same. That needs a start.
+        let used = self.mentioned.borrow().clone();
+        if !matches!(report.verdict, Verdict::Proved | Verdict::ProvedUpTo(_)) {
+            return report;
+        }
+        let (differ, unclear) = self.starting_values(&used);
+        report.assumptions.extend(unclear.into_iter().map(|n| format!("{n} starts with the same contents on both sides")));
+        if differ.is_empty() {
+            return report;
+        }
+        self.fresh = differ;
+        self.deadline = Instant::now() + self.opts.timeout;
+        let first_call = self.attempt();
+        let names = self.fresh.iter().cloned().collect::<Vec<_>>().join(", ");
+        match first_call.verdict {
+            Verdict::Proved => report,
+            Verdict::Unknown(why) => Report::unknown(format!("equal, except that {names} may start with different values: {why}")),
+            _ => first_call,
+        }
+    }
+
+    /// Variables both sides define, but with different first values, and those
+    /// where that is hard to tell.
+    fn starting_values(&self, used: &BTreeSet<String>) -> (BTreeSet<String>, BTreeSet<String>) {
+        let setups = self.setups(1, false);
+        let bytes = |i: usize, name: &str| -> Option<Vec<Option<u8>>> {
+            let m = [self.a.module, self.b.module][i];
+            let (own, _) = m.globals.iter().find(|(n, g)| !g.constant && !g.external && m.plain_name(n) == name)?;
+            let mut x = Exec::new(m, setups[i]);
+            // Padding holds nothing, which any value agrees with.
+            let byte = |c: Cell| match c.split() {
+                Cell::Byte { undef, .. } if is_true(&undef) => Some(None),
+                Cell::Byte { v, .. } => v.simplify().as_u64().map(|b| Some(b as u8)),
+                _ => None,
+            };
+            Some(x.first_value(own).ok()?.into_iter().map(byte).collect::<Option<_>>().unwrap_or_default())
+        };
+        let (mut differ, mut unclear) = (BTreeSet::new(), BTreeSet::new());
+        for name in self.globals.intersection(used) {
+            let defined = |m: &Module| m.globals.iter().any(|(n, g)| !g.constant && !g.external && m.plain_name(n) == *name);
+            if !defined(self.a.module) || !defined(self.b.module) {
+                // One variable, defined in one place.
+                continue;
+            }
+            match (bytes(0, name), bytes(1, name)) {
+                (Some(x), Some(y)) if !x.is_empty() && x.len() == y.len() => {
+                    if x.iter().zip(&y).any(|(x, y)| x.is_some() && y.is_some() && x != y) {
+                        differ.insert(name.clone());
+                    }
+                }
+                _ => {
+                    unclear.insert(name.clone());
+                }
+            }
+        }
+        (differ, unclear)
+    }
+
+    fn attempt(&self) -> Report {
         let (c, opts) = (self, self.opts);
         // A shallow look finds most differences, and rules out claims about nothing.
         let wanted = opts.unwind.unwrap_or(DEFAULT_UNWIND);
@@ -182,29 +246,8 @@ impl Checker<'_> {
 /// Variables that can change, by plain name. Streams the C library owns are left
 /// out: they need not be declared by both sides.
 fn changeable(m: &Module) -> BTreeSet<String> {
-    let own = m.globals.iter().filter(|(_, g)| !g.constant).map(|(n, _)| names::plain(n));
-    own.filter(|n| !["stdin", "stdout", "stderr"].contains(&n.as_str())).collect()
-}
-
-/// Whether anything reachable from this function catches exceptions.
-fn catches(m: &Module, name: &str) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut todo = vec![name];
-    while let Some(f) = todo.pop().and_then(|n| m.function(n)) {
-        for op in f.blocks.iter().flat_map(|b| &b.insts).map(|i| &i.op) {
-            if matches!(op, Op::Invoke(..)) {
-                return true;
-            }
-            if let Some(Value::Global(n)) = op.as_call().map(|c| &c.callee)
-                && seen.insert(n) {
-                    todo.push(n);
-                }
-        }
-        while todo.last().is_some_and(|n| m.function(n).is_none()) {
-            todo.pop();
-        }
-    }
-    false
+    let own = m.globals.iter().filter(|(_, g)| !g.constant).map(|(n, _)| m.plain_name(n));
+    own.filter(|n| !names::is_stream(n)).collect()
 }
 
 fn undefined_functions(m: &Module) -> BTreeSet<String> {
@@ -219,7 +262,10 @@ struct Checker<'a> {
     /// Functions both sides call and neither defines.
     externals: BTreeSet<String>,
     globals: BTreeSet<String>,
-    exceptions: bool,
+    /// See `Setup::fresh`.
+    fresh: BTreeSet<String>,
+    /// Global variables that either function uses.
+    mentioned: std::cell::RefCell<BTreeSet<String>>,
     /// Atomic operations count as events, as far as nothing else is assumed.
     alone: bool,
     synced: std::cell::Cell<bool>,
@@ -232,7 +278,7 @@ struct Checker<'a> {
 impl Checker<'_> {
     fn setups(&self, unwind: u32, exact_floats: bool) -> [Setup<'_>; 2] {
         let deadline = self.deadline;
-        [&self.proven.a, &self.proven.b].map(|proven| Setup { unwind, proven, externals: &self.externals, globals: &self.globals, exceptions: self.exceptions, alone: self.alone, deadline, exact_floats, opaque: false, summarize: None })
+        [&self.proven.a, &self.proven.b].map(|proven| Setup { unwind, proven, externals: &self.externals, globals: &self.globals, fresh: &self.fresh, alone: self.alone, deadline, exact_floats, opaque: false, summarize: None })
     }
 
     /// With `all_or_nothing`, stops early unless the bound covers every input.
@@ -255,6 +301,7 @@ impl Checker<'_> {
             if !exact && rounds {
                 q.probing = true;
             }
+            self.mentioned.borrow_mut().extend(q.x.iter().flat_map(|x| x.mentioned.iter().cloned()));
             self.synced.set(self.synced.get() || q.x.iter().any(|x| x.synced));
             q.deadline = deadline;
             let r = q.solve(self.opts, unwind);
@@ -283,6 +330,7 @@ impl Checker<'_> {
             funcs,
             modules: [self.a.module, self.b.module],
             setups,
+            labels: [self.a.label, self.b.label],
             args: &args,
             pre,
             heads: [&unbounded[0], &unbounded[1]].map(|u| u.heads.clone()),
@@ -291,6 +339,7 @@ impl Checker<'_> {
             deadline: setups[0].deadline,
         };
         let done = induct::prove(&task)?;
+        self.mentioned.borrow_mut().extend(done.globals);
         let reusable = (done.pure && assumptions.is_empty() && done.notes.is_empty() && !self.opts.ignore_undefined).then_some(false);
         assumptions.extend(done.notes);
         assumptions.sort();
@@ -312,6 +361,8 @@ struct Query<'a> {
     out: [Outcome; 2],
     /// Only a proof is of interest, so differences need no explanation.
     probing: bool,
+    /// The difference found hangs on bits that an operation leaves open.
+    open_bits: bool,
     /// See `Checker::slow`.
     slow: bool,
     deadline: Instant,
@@ -398,6 +449,10 @@ fn promises(side: &Side, f: &Function, args: &[Val], pre: &mut Bool, notes: &mut
     Ok(())
 }
 
+pub fn overlap_note([x, y]: &[String; 2], label: &str) -> String {
+    format!("{x} and {y} do not overlap ({label})")
+}
+
 /// `noalias` parameters: memory written through one pointer is not also used
 /// through another. Returns the condition and the pairs of names it is about.
 pub fn apart(f: &Function, accesses: &[Access]) -> Res<(Bool, BTreeSet<[String; 2]>)> {
@@ -415,7 +470,7 @@ pub fn apart(f: &Function, accesses: &[Access]) -> Res<(Bool, BTreeSet<[String; 
             if pairs > MAX_PAIRS {
                 return Err("too many memory accesses to check for overlap".into());
             }
-            let apart = or(&ule(&add(&w.addr, &u64c(w.size)), &x.addr), &ule(&add(&x.addr, &u64c(x.size)), &w.addr));
+            let apart = or(&ule(&add(&w.addr, &w.len()), &x.addr), &ule(&add(&x.addr, &x.len()), &w.addr));
             all = and(&all, &implies(&and(&w.cond, &x.cond), &apart));
             let mut names = [name(w.param), name(x.param)];
             names.sort();
@@ -479,7 +534,7 @@ impl<'a> Query<'a> {
         for (i, s) in [a, b].iter().enumerate() {
             let (cond, names) = apart(funcs[i], &out[i].accesses)?;
             pre = and(&pre, &cond);
-            assumptions.extend(names.into_iter().map(|[x, y]| format!("{x} and {y} do not overlap ({})", s.label)));
+            assumptions.extend(names.iter().map(|n| overlap_note(n, s.label)));
         }
         for ax in x.iter().flat_map(|x| &x.axioms) {
             pre = and(&pre, ax);
@@ -487,7 +542,7 @@ impl<'a> Query<'a> {
         assumptions.extend(x.iter().flat_map(|x| x.notes.iter().cloned()));
         assumptions.sort();
         assumptions.dedup();
-        Ok(Query { sides: [a, b], funcs, args, x, out, probing: false, slow: false, deadline: setups[0].deadline, pre, assumptions })
+        Ok(Query { sides: [a, b], funcs, args, x, out, probing: false, open_bits: false, slow: false, deadline: setups[0].deadline, pre, assumptions })
     }
 
     fn kinds(&self, i: usize) -> Kinds {
@@ -504,7 +559,7 @@ impl<'a> Query<'a> {
     }
 
     fn nondet(&self) -> bool {
-        self.x.iter().any(|x| x.nondet_used)
+        self.open_bits || self.x.iter().any(|x| x.nondet_used)
     }
 
     fn ask(&self, deadline: Instant, conds: &[&Bool]) -> (SatResult, Option<Model>) {
@@ -588,7 +643,19 @@ impl<'a> Query<'a> {
                     if self.probing {
                         return Err("not proven with rounding left open".into());
                     }
-                    let base = all([&self.pre, &covered, cond]);
+                    let mut base = all([&self.pre, &covered, cond]);
+                    // Which NaN or zero comes out can be up to the processor, so look
+                    // for a difference that does not hang on it.
+                    let plain = |v: &BV| eq(v, &constant("0", v.get_size()).unwrap());
+                    let plain: Vec<Bool> = self.x.iter().flat_map(|x| &x.floats.open).map(plain).collect();
+                    let mut m = m;
+                    if !plain.is_empty() {
+                        let usual = and(&base, &all(&plain));
+                        match self.ask(deadline, &[&usual]) {
+                            (SatResult::Sat, better) => (base, m) = (usual, better),
+                            _ => self.open_bits = true,
+                        }
+                    }
                     let m = self.nicer_model(&base).or(m).ok_or("solver gave no model")?;
                     return self.explain(&m, only_undef, opts);
                 }
@@ -626,6 +693,16 @@ impl<'a> Query<'a> {
                 });
             }
         }
+        // Writing back what was there is harmless, if it can be written at all.
+        if self.out.iter().any(|o| o.accesses.iter().any(|a| a.write)) {
+            let at = BV::new_const("written", 64);
+            let [x, y] = [0, 1].map(|i| writes(&self.out[i].accesses, &at));
+            let one = or(&and(&x, &not(&y)), &and(&y, &not(&x)));
+            let soon = deadline.min(Instant::now() + SPARE);
+            if self.ask(soon, &[&self.pre, &covered, &a.ret, &b.ret, &one]).0 != SatResult::Unsat {
+                self.assumptions.push(WRITABLE.into());
+            }
+        }
         match self.ask(deadline, &[&self.pre, &bound]).0 {
             SatResult::Unsat => Ok(Verdict::Proved),
             _ => Ok(Verdict::ProvedUpTo(unwind)),
@@ -657,8 +734,15 @@ impl<'a> Query<'a> {
                 _ => {}
             }
         }
+        // Little is mapped there yet in a new process, so it can be run natively.
+        let mut low = tt();
+        for a in &self.args {
+            if let Val::Ptr(p) = a {
+                low = and(&low, &ult(&p.targets[0].off, &u64c(1 << 46)));
+            }
+        }
         let quick = || Instant::now() + Duration::from_secs(2);
-        [and(&small, &tidy), small.clone(), tidy.clone()]
+        [and(&small, &tidy), and(&small, &low), tidy.clone(), low]
             .iter()
             .find_map(|extra| self.ask(quick(), &[base, extra]).1)
     }
@@ -842,7 +926,17 @@ impl<'a> Query<'a> {
         for o in self.x.iter().flat_map(|x| &x.objects) {
             let (Kind::Global(n), Some(size)) = (&o.kind, o.size.as_u64().filter(|n| (1..=8).contains(n))) else { continue };
             let name = format!("{n} (global)");
-            if out.iter().any(|(m, _)| *m == name) || ["stdin", "stdout", "stderr"].contains(&n.as_str()) {
+            if out.iter().any(|(m, _)| *m == name) || names::is_stream(n) {
+                continue;
+            }
+            if self.x[0].setup.fresh.contains(n) {
+                let start = |i: usize| {
+                    let o = self.x[i].objects.iter().find(|o| o.kind == Kind::Global(n.clone()))?;
+                    let Data::Cells(c) = &o.initial.as_ref()?.data else { return None };
+                    Some(format!("{} in {}", self.cells(c, m, 8).join(" "), self.sides[i].label))
+                };
+                let starts: Vec<String> = [0, 1].into_iter().filter_map(start).collect();
+                out.push((name, format!("starts as {}", starts.join(", "))));
                 continue;
             }
             let byte = |k: u64| number(m, &BV::new_const(format!("global {n} byte {k}"), 8)).unwrap_or(0);
@@ -883,7 +977,7 @@ impl<'a> Query<'a> {
                 ("write", [fd, n]) => format!("writes {n} bytes to file {fd}:"),
                 ("read", [fd, n]) => format!("reads up to {n} bytes from file {fd}"),
                 ("input", _) => "reads a character".into(),
-                ("exit" | "immediate exit", [code]) => format!("exits with code {code}"),
+                ("exit" | "quick exit" | "immediate exit", [code]) => format!("exits with code {code}"),
                 (what, _) => format!("{what}({})", args.join(", ")),
             });
         }
@@ -1127,7 +1221,7 @@ static NOTHING: std::sync::LazyLock<(HashMap<String, Known>, BTreeSet<String>)> 
 impl<'a> Predictor<'a> {
     pub fn new(side: Side<'a>, unwind: u32) -> Res<Self> {
         let deadline = Instant::now() + Duration::from_secs(60);
-        let setup = Setup { unwind, proven: &NOTHING.0, externals: &NOTHING.1, globals: &NOTHING.1, exceptions: false, alone: true, deadline, exact_floats: true, opaque: false, summarize: None };
+        let setup = Setup { unwind, proven: &NOTHING.0, externals: &NOTHING.1, globals: &NOTHING.1, fresh: &NOTHING.1, alone: true, deadline, exact_floats: true, opaque: false, summarize: None };
         Ok(Predictor { query: Query::new(side, side, [setup, setup])? })
     }
 

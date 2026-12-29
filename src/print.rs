@@ -46,16 +46,14 @@ impl Layout {
 
     /// Layouts that always look the same are written the same.
     fn tidy(mut self) -> Layout {
-        if self.width <= 1 {
+        // Zero printed with no digits is the one text shorter than that.
+        if self.width <= 1 && self.digits != Some(0) {
             self.width = 0;
         }
         if self.width == 0 || self.zeros {
             (self.side, self.fill) = (Side::Right, ' ');
         }
         self.zeros &= self.width != 0;
-        if self.base != 'd' {
-            (self.plus, self.space) = (false, false);
-        }
         self
     }
 
@@ -186,8 +184,9 @@ impl Exec<'_> {
         if let (Some(n), Some(m)) = (negative.as_bool(), wide.as_u64()) {
             return self.put_text(to, &layout.render(n, m.into()), &tt(), st);
         }
-        // Without padding, what comes first is just text.
-        if let Some(always) = layout.prefix.filter(|_| layout.width == 0 && layout.digits.is_none()) {
+        // Without padding or a sign, what comes first is just text.
+        let bare = layout.width == 0 && layout.digits.is_none() && !layout.plus && !layout.space;
+        if let Some(always) = layout.prefix.filter(|_| bare) {
             let marked = if always { tt() } else { not(&eq(v, &constant("0", w).unwrap())) };
             self.put_text(to, layout.mark(), &marked, st);
             return self.print_number(to, &Layout { prefix: None, ..layout.clone() }, v, signed, st);
@@ -210,7 +209,8 @@ impl Exec<'_> {
         self.event(st, &format!("{} {nan}", layout.name()), &[to, &v], &strange);
     }
 
-    pub fn format(&mut self, to: &BV, format: &Ptr, args: &[Val], st: &mut State) -> Res<()> {
+    /// Each argument comes with whether it is a floating-point number.
+    pub fn format(&mut self, to: &BV, format: &Ptr, args: &[(&Val, bool)], st: &mut State) -> Res<()> {
         let mut text = vec![];
         self.text(format, None, st, |_, _, b, _| text.push(b.as_u64().map(|b| b as u8)))?;
         let text: Vec<u8> = text.into_iter().collect::<Option<_>>().ok_or("format string that is not constant")?;
@@ -236,7 +236,7 @@ impl Exec<'_> {
     }
 
     /// One `%` conversion of `printf`.
-    fn conversion<'v>(&mut self, to: &BV, spec: &str, args: &mut impl Iterator<Item = &'v Val>, st: &mut State) -> Res<()> {
+    fn conversion<'v>(&mut self, to: &BV, spec: &str, args: &mut impl Iterator<Item = &'v (&'v Val, bool)>, st: &mut State) -> Res<()> {
         let refuse = || format!("format %{spec}");
         let mut layout = Layout::plain('d');
         let mut rest = spec;
@@ -260,7 +260,7 @@ impl Exec<'_> {
         };
         layout.width = take(&mut rest);
         if rest == ".*s" && layout == Layout::plain('d') {
-            let (Some(Val::Int(n, bad)), Some(Val::Ptr(p))) = (args.next(), args.next()) else { return Err(refuse()) };
+            let (Some((Val::Int(n, bad), false)), Some((Val::Ptr(p), _))) = (args.next(), args.next()) else { return Err(refuse()) };
             st.path.push(&not(bad));
             // A negative limit means none.
             let n = sext(&n.bv(), 64);
@@ -278,15 +278,21 @@ impl Exec<'_> {
             "h" => 16,
             _ => 64,
         };
-        match (kind, args.next()) {
-            ("c", Some(Val::Int(b, p))) if plain => {
+        let Some(&(value, is_float)) = args.next() else { return Err(refuse()) };
+        // An argument of another size or kind is read from the wrong place, and `l`
+        // before `c` or `s` means wide characters.
+        let width = if let Val::Int(b, _) = value { b.width() } else { 64 };
+        let whole = !is_float && width == size.max(32);
+        let double = is_float && width == 64;
+        match (kind, value) {
+            ("c", Val::Int(b, p)) if plain && whole && size == 32 => {
                 st.path.push(&not(p));
                 self.put(st, to, &trunc(&b.bv(), 8), &tt());
             }
-            ("s", Some(Val::Ptr(p))) if plain => {
+            ("s", Val::Ptr(p)) if plain && size == 32 => {
                 self.text(&p.clone(), None, st, |x, st, b, going| x.put(st, to, b, going))?;
             }
-            ("d" | "i" | "u" | "x" | "X" | "o" | "b", Some(Val::Int(b, p))) if b.width() >= size.min(32) => {
+            ("d" | "i" | "u" | "x" | "X" | "o" | "b", Val::Int(b, p)) if whole => {
                 st.path.push(&not(p));
                 layout.digits = decimals;
                 layout.zeros &= decimals.is_none();
@@ -301,11 +307,11 @@ impl Exec<'_> {
                 (layout.plus, layout.space) = (layout.plus && signed, layout.space && signed);
                 self.print_number(to, &layout.tidy(), &trunc(&b.bv(), size), signed, st);
             }
-            ("f" | "F", Some(Val::Int(b, p))) if layout.prefix.is_none() => {
+            ("f" | "F", Val::Int(b, p)) if double && layout.prefix.is_none() => {
                 st.path.push(&not(p));
                 self.print_fixed(to, &layout.tidy(), decimals.unwrap_or(6), &b.bv(), "C's not a number", st);
             }
-            ("e" | "E" | "g" | "G" | "a" | "A", Some(Val::Int(b, p))) => {
+            ("e" | "E" | "g" | "G" | "a" | "A", Val::Int(b, p)) if double => {
                 st.path.push(&not(p));
                 self.nondet_used = true;
                 self.event(st, &format!("print %{spec}"), &[to, &b.bv()], &tt());
@@ -494,6 +500,8 @@ mod tests {
         assert_eq!(l(&|l| (l.base, l.prefix) = ('x', Some(true))).render(false, 0), format!("{:#x}", 0));
         assert_eq!(l(&|l| (l.base, l.prefix) = ('x', Some(false))).render(false, 0), "0");
         assert_eq!(l(&|l| l.plus = true).render(false, 7), format!("{:+}", 7));
+        assert_eq!(l(&|l| (l.base, l.plus, l.prefix) = ('x', true, Some(true))).tidy().render(false, 255), format!("{:+#x}", 255));
+        assert_eq!(l(&|l| (l.width, l.digits) = (1, Some(0))).tidy().render(false, 0), " ");
     }
 
     #[test]

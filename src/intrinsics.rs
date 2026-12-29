@@ -1,7 +1,7 @@
 //! LLVM intrinsics and the few C library functions compilers emit on their own.
 
 use crate::exec::*;
-use crate::ir::{Call, Pred, Type};
+use crate::ir::{Call, Fast, Pred, Type};
 use crate::memory::*;
 use crate::sym::*;
 use z3::ast::{Array, Ast, BV, Bool};
@@ -64,6 +64,9 @@ impl Exec<'_> {
             .collect();
         let base = base.join(".");
         match base.as_str() {
+            "memcpy" | "memmove" | "memcpy.inline" | "memset" | "memset.inline" if self.volatile_bytes(args, st)? => {
+                return Ok(Some(None));
+            }
             "memcpy" | "memmove" | "memcpy.inline" => {
                 self.copy(args, base != "memmove", st)?;
                 return Ok(Some(None));
@@ -218,7 +221,7 @@ impl Exec<'_> {
             bits.push(b.bv());
             poison = or(&poison, p);
         }
-        self.math(name, &bits).map(|v| Val::int(v).add_poison(&poison))
+        self.math(name, &bits, false).map(|v| Val::int(v).add_poison(&poison))
     }
 
     fn float_intrinsic(&mut self, base: &str, call: &Call, args: &[BV], poison: &Bool) -> Res<Option<Val>> {
@@ -232,13 +235,14 @@ impl Exec<'_> {
                 let mask = args.get(1).and_then(|m| m.as_u64()).ok_or("float class")?;
                 return Ok(Some(Val::bool(self.float_class(&args[0], mask)).add_poison(poison)));
             }
-            _ => self.math(base, args),
+            _ => self.math(base, args, call.fast.nsz),
         };
         let Some(v) = v else { return Ok(None) };
         let bad = if to == 0 {
+            let fast = Fast { nsz: call.fast.nsz && !base.contains("min") && !base.contains("max"), ..call.fast };
             let mut values: Vec<&BV> = args.iter().collect();
             values.push(&v);
-            self.fast_poison(&call.fast, &values)?
+            self.fast_poison(&fast, &values)?
         } else {
             ff()
         };
@@ -282,16 +286,20 @@ impl Exec<'_> {
         let [t] = p.targets.as_slice() else { return Err("memory operation on one of several objects".into()) };
         st.path.push(&not(&p.poison));
         Ok(match t.base {
-            Base::Caller(_) => {
+            Base::Caller(param) => {
                 if st.caller_poison.is_some() || st.freed.is_some() {
                     return Err("memory operation of variable length here".into());
                 }
                 self.effects = true;
                 self.outside = true;
                 st.path.push(&or(&eq(n, &u64c(0)), &uf_bool("valid range", &[&t.off, n])));
+                self.accesses.push(Access { cond: st.path.cond(), param, addr: t.off.clone(), size: 0, long: Some(n.clone()), write });
                 ((st.caller.clone(), flags(true)), t.off.clone())
             }
             Base::Object(id) => {
+                if write {
+                    self.changes(id)?;
+                }
                 let o = &self.objects[id as usize];
                 match st.content(id, &self.objects) {
                     Some(Content { data: Data::Bytes { data, init }, live }) if !(write && o.kind == Kind::Constant) => {
@@ -327,10 +335,57 @@ impl Exec<'_> {
         Ptr { targets, poison: p.poison.clone() }
     }
 
+    /// Whether a memory operation was dealt with as a volatile one.
+    fn volatile_bytes(&mut self, args: &[Val], st: &mut State) -> Res<bool> {
+        let Some(Val::Int(marked, _)) = args.get(3) else { return Ok(false) };
+        let (dst, src) = Self::pointers(args)?;
+        let watched = self.contested(dst) || src.is_some_and(|s| self.contested(s));
+        if is_false(&marked.bool()) || !watched {
+            return Ok(false);
+        }
+        let n = if let Some(Val::Int(n, _)) = args.get(2) { n.bv().as_u64() } else { None };
+        let n = n.filter(|n| *n <= 512).ok_or("volatile access of this size")?;
+        let ty = Type::Array(Box::new(Type::Int(8)), n);
+        // How many instructions it takes is up to the compiler.
+        self.nondet_used = true;
+        let v = match (src, args.get(1)) {
+            (Some(s), _) => {
+                let cells = self.read_cells(st, s, n, 1, &tt())?;
+                match self.volatile(s, &ty, None, st)? {
+                    Some(v) => v,
+                    None => self.decode(&ty, &cells, false)?,
+                }
+            }
+            (_, Some(Val::Int(b, p))) => Val::Agg(vec![Val::int(trunc(&b.bv(), 8)).add_poison(p); n as usize]),
+            _ => return Err("volatile access".into()),
+        };
+        self.volatile(dst, &ty, Some(&v), st)?;
+        let cells = self.encode(&ty, &v)?;
+        self.write_cells(st, dst, &cells, 1, &tt())?;
+        Ok(true)
+    }
+
+    /// `memcpy` requires its operands to be the same or not to touch.
+    fn keep_apart(dst: &Ptr, src: &Ptr, n: &BV, st: &mut State) {
+        for d in &dst.targets {
+            for s in &src.targets {
+                let related = matches!((d.base, s.base), (Base::Caller(_), Base::Caller(_))) || d.base == s.base;
+                if related {
+                    let apart = or(&ule(&add(&d.off, n), &s.off), &ule(&add(&s.off, n), &d.off));
+                    let fine = or(&eq(&d.off, &s.off), &or(&apart, &eq(n, &u64c(0))));
+                    st.path.push(&implies(&and(&d.cond, &s.cond), &fine));
+                }
+            }
+        }
+    }
+
     fn copy(&mut self, args: &[Val], no_overlap: bool, st: &mut State) -> Res<()> {
         let (dst, src) = Self::pointers(args)?;
         let src = src.ok_or("copy without a source")?;
         if let Some(n) = self.open_length(args.get(2), st) {
+            if no_overlap {
+                Self::keep_apart(dst, src, &n, st);
+            }
             let (from, soff) = self.region(src, &n, st, false)?;
             let (to, doff) = self.region(dst, &n, st, true)?;
             let all: [&dyn Ast; 5] = [&to.0, &doff, &from.0, &soff, &n];
@@ -345,16 +400,7 @@ impl Exec<'_> {
             return Ok(());
         }
         if no_overlap {
-            for d in &dst.targets {
-                for s in &src.targets {
-                    let related = matches!((d.base, s.base), (Base::Caller(_), Base::Caller(_))) || d.base == s.base;
-                    if related {
-                        let apart = or(&ule(&add(&d.off, &n), &s.off), &ule(&add(&s.off, &n), &d.off));
-                        let fine = or(&eq(&d.off, &s.off), &or(&apart, &eq(&n, &u64c(0))));
-                        st.path.push(&implies(&and(&d.cond, &s.cond), &fine));
-                    }
-                }
-            }
+            Self::keep_apart(dst, src, &n, st);
         }
         if is_num(&n) {
             let cells = self.read_cells(st, src, max, 1, &tt())?;
@@ -407,7 +453,15 @@ impl Exec<'_> {
         if let Some(n) = self.open_length(args.get(2), st) {
             let (x, i) = self.region(a, &n, st, false)?;
             let (y, j) = self.region(b, &n, st, false)?;
-            return Ok(Val::int(uf_bv("compared bytes", &[&x.0, &i, &y.0, &j, &n], *w)));
+            let of: [&dyn Ast; 5] = [&x.0, &i, &y.0, &j, &n];
+            let r = uf_bv("compared bytes", &of, *w);
+            if ordered {
+                return Ok(Val::int(r));
+            }
+            // `bcmp` agrees with `memcmp` on what is equal, and on nothing else.
+            let (zero, other) = (num(0, *w), uf_bv("differing bytes", &of, *w));
+            self.axioms.push(eq_bool(&eq(&r, &zero), &eq(&other, &zero)));
+            return Ok(Val::int(other));
         }
         let (n, max) = self.length(args.get(2), st)?;
         let mut steps = vec![];
@@ -428,13 +482,13 @@ impl Exec<'_> {
         }
         let zero = num(0, *w);
         let r = self.nondet(*w);
-        self.axioms.push(cmp(&same, &eq(&r, &zero)));
+        self.axioms.push(eq_bool(&same, &eq(&r, &zero)));
         if ordered {
-            self.axioms.push(implies(&not(&same), &cmp(&less, &slt(&r, &zero))));
+            self.axioms.push(implies(&not(&same), &eq_bool(&less, &slt(&r, &zero))));
         }
         return Ok(Val::int(r));
 
-        fn cmp(a: &Bool, b: &Bool) -> Bool {
+        fn eq_bool(a: &Bool, b: &Bool) -> Bool {
             and(&implies(a, b), &implies(b, a))
         }
     }

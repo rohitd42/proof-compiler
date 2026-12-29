@@ -19,7 +19,7 @@ impl Exec<'_> {
         let mut all: Vec<&dyn Ast> = vec![&st.history];
         all.extend(args.iter().map(|a| *a as &dyn Ast));
         let next = uf_bv(&format!("event {what}"), &all, 64);
-        self.log.push(Event { cond: and(&st.path.cond(), guard), what: what.into(), args: args.iter().map(|a| (*a).clone()).collect() });
+        self.log.push(Event { cond: and(&st.path.cond(), guard), guard: guard.clone(), what: what.into(), args: args.iter().map(|a| (*a).clone()).collect() });
         st.history = ite(guard, &next, &st.history);
         self.effects = true;
         let prints = matches!(what, "output" | "flush") || what.starts_with("number") || what.starts_with("print ");
@@ -88,7 +88,7 @@ impl Exec<'_> {
     pub fn outside(&mut self, name: &str, call: &Call, args: &[Val], st: &mut State) -> Res<Option<Option<Val>>> {
         let known = [
             "putchar", "putchar_unlocked", "putc", "fputc", "_IO_putc", "puts", "fputs", "fwrite", "printf", "fprintf", "write", "read",
-            "getchar", "getc", "fgetc", "_IO_getc", "fflush", "exit", "_exit", "_Exit", "strlen",
+            "getchar", "getc", "fgetc", "_IO_getc", "fflush", "exit", "quick_exit", "_exit", "_Exit", "strlen",
         ];
         if !known.contains(&name) {
             return Ok(None);
@@ -109,8 +109,7 @@ impl Exec<'_> {
             Type::Int(w) => *w,
             _ => 32,
         };
-        // Some non-negative number, when the C standard says no more than that.
-        let vague = |x: &Self, st: &State| bv2(&x.answer(st, ret_width), &constant("1", ret_width).unwrap(), |a, b| a.bvlshr(b));
+        let before = st.history.clone();
         let r = match name {
             "strlen" => {
                 let p = ptr(0)?;
@@ -134,7 +133,9 @@ impl Exec<'_> {
                 if name == "puts" {
                     self.put(st, &to, &newline, &tt());
                 }
-                vague(self, st)
+                // Some non-negative number; the C standard says no more than that.
+                let r = uf_bv(&format!("result of {name}"), &[&before, &st.history], ret_width);
+                bv2(&r, &constant("1", ret_width).unwrap(), |a, b| a.bvlshr(b))
             }
             "fwrite" => {
                 let (size, count) = (int(1, st)?, int(2, st)?);
@@ -149,8 +150,11 @@ impl Exec<'_> {
             "printf" | "fprintf" => {
                 let first = usize::from(name == "fprintf");
                 let to = if first == 0 { self.stream("stdout", st)? } else { self.ptr_to_int(&*ptr(0)?) };
-                self.format(&to, &*ptr(first)?, &args[first + 1..], st)?;
-                vague(self, st)
+                let logged = self.log.len();
+                let kinds = call.args[first + 1..].iter().map(|(t, ..)| matches!(self.m.resolve(t), Type::Float(_)));
+                let args: Vec<(&Val, bool)> = args[first + 1..].iter().zip(kinds).collect();
+                self.format(&to, &*ptr(first)?, &args, st)?;
+                self.printed(logged, ret_width)
             }
             "write" => {
                 let (fd, n) = (int(0, st)?, int(2, st)?);
@@ -190,7 +194,11 @@ impl Exec<'_> {
             // `exit`: the process ends; what follows never runs.
             _ => {
                 let code = bv2(&int(0, st)?, &BV::from_u64(0xff, 32), |a, b| a.bvand(b));
-                let how = if name == "exit" { "exit" } else { "immediate exit" };
+                let how = match name {
+                    "exit" => "exit",
+                    "quick_exit" => "quick exit",
+                    _ => "immediate exit",
+                };
                 self.event(st, how, &[&code], &tt());
                 self.aborts.add(st, &tt());
                 st.path.push(&ff());
@@ -198,6 +206,22 @@ impl Exec<'_> {
             }
         };
         Ok(Some((call.ret != Type::Void).then(|| Val::int(r))))
+    }
+
+    /// How many characters the events since then printed.
+    fn printed(&self, from: usize, w: u32) -> BV {
+        let mut n = BV::from_u64(0, w);
+        for e in &self.log[from..] {
+            let one = if e.what == "output" {
+                BV::from_u64(1, w)
+            } else {
+                // The first argument is the stream.
+                let of: Vec<&dyn Ast> = e.args[1..].iter().map(|a| a as &dyn Ast).collect();
+                uf_bv(&format!("length of {}", e.what), &of, w)
+            };
+            n = add(&n, &ite(&e.guard, &one, &BV::from_u64(0, w)));
+        }
+        n
     }
 
     /// How many of `n` bytes the system took or gave: -1 on failure, never more

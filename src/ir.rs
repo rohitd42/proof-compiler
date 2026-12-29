@@ -46,7 +46,7 @@ pub enum Value {
     /// The bits of a `double`, converted to the constant's own type when used.
     Double(u64),
     /// Bits in the format of the constant's own type.
-    FloatBits(u64),
+    FloatBits(u128),
     Null,
     Undef,
     Poison,
@@ -123,6 +123,8 @@ pub struct Fast {
     pub nnan: bool,
     pub ninf: bool,
     pub nsz: bool,
+    /// A product and a sum may be rounded once, if the processor can.
+    pub contract: bool,
     /// Reordering and approximation: results depend on later compiler choices.
     pub loose: bool,
 }
@@ -159,6 +161,14 @@ pub struct How {
     pub order: Option<String>,
 }
 
+/// Which exceptions a landing pad takes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Clauses {
+    pub text: String,
+    /// Every exception, whatever its type.
+    pub all: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     Bin(BinOp, Flags, Type, Value, Value),
@@ -181,7 +191,7 @@ pub enum Op {
     /// A call that continues at the first label, or at the second if it throws.
     Invoke(Box<Call>, String, String),
     /// Where a thrown exception lands, giving a description of it.
-    LandingPad(Type),
+    LandingPad(Type, Clauses),
     Resume,
     ExtractElement(Typed, Typed),
     InsertElement(Typed, Typed, Typed),
@@ -280,6 +290,10 @@ pub struct Function {
     pub reg_names: Vec<String>,
     /// Private to its module, so not a candidate for comparison by default.
     pub internal: bool,
+    /// May turn out not to exist, and then its address is null.
+    pub weak: bool,
+    /// Its address means nothing, so it may be merged with an equal one.
+    pub unnamed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -292,6 +306,10 @@ pub struct Global {
     pub external: bool,
     pub internal: bool,
     pub thread_local: bool,
+    /// See `Function::weak`.
+    pub weak: bool,
+    /// See `Function::unnamed`.
+    pub unnamed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -300,11 +318,14 @@ pub struct Module {
     pub globals: HashMap<String, Global>,
     pub aliases: HashMap<String, String>,
     pub functions: HashMap<String, Function>,
-    /// Calls to functions whose names contain one of these do nothing. Set by the
+    /// Functions that do nothing, as patterns for `names::matches`. Set by the
     /// language configuration.
     pub ignored_calls: Vec<String>,
-    /// Functions that end the program, whatever else they do. Set likewise.
+    /// Functions that end the program abnormally, whatever else they do. Set likewise.
     pub aborting_calls: Vec<String>,
+    /// The processor this is meant for may be able to multiply and add in one step,
+    /// rounding once.
+    pub may_fuse: bool,
 }
 
 fn round_up(n: u64, align: u64) -> u64 {
@@ -321,6 +342,13 @@ impl Module {
             name = self.aliases.get(name)?;
         }
         None
+    }
+
+    /// The name a global variable has on both sides. Each thread having its own is
+    /// part of it: such a variable is not the same thing as a shared one.
+    pub fn plain_name(&self, name: &str) -> String {
+        let own = self.globals.get(name).is_some_and(|g| g.thread_local);
+        crate::names::plain(name) + if own { " (thread-local)" } else { "" }
     }
 
     /// Look through a named struct type.

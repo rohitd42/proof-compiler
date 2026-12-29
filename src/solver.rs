@@ -88,22 +88,26 @@ pub fn ask(deadline: Instant, logic: Option<&str>, conds: &[&Bool]) -> (SatResul
     (SatResult::Unknown, None)
 }
 
-/// Whether unknown numbers are multiplied with each other.
+/// Whether unknown numbers are multiplied with each other, in a way that `Integers`
+/// can handle.
 fn multiplies(question: &Bool) -> bool {
     let mut seen = HashSet::new();
     let mut todo = vec![Dynamic::from_ast(question)];
+    let mut found = false;
     while let Some(a) = todo.pop() {
         if !a.is_app() || !seen.insert(a.clone()) {
             continue;
         }
         let parts = a.children();
         let known = |d: &Dynamic| d.as_bv().is_some_and(|v| v.is_const_numeral());
-        if a.decl().kind() == DeclKind::Bmul && parts.iter().filter(|p| !known(p)).count() > 1 {
-            return true;
+        match a.decl().kind() {
+            DeclKind::Bmul => found |= parts.iter().filter(|p| !known(p)).count() > 1,
+            DeclKind::BsmulNoOvfl | DeclKind::BsmulNoUdfl => return false,
+            _ => {}
         }
         todo.extend(parts);
     }
-    false
+    found
 }
 
 trait Numeral {

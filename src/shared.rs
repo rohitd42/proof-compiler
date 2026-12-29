@@ -25,6 +25,10 @@ pub struct Shared {
     pub writable: bool,
 }
 
+fn one_sided(name: &str) -> String {
+    format!("changing variable {name}, which only one side has, around calls to other code")
+}
+
 fn terms(v: &[Dynamic]) -> Vec<&dyn Ast> {
     v.iter().map(|d| d as &dyn Ast).collect()
 }
@@ -81,10 +85,29 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// The name of a global variable that the other side does not have.
+    fn lone_global(&self, id: u32) -> Option<String> {
+        match &self.objects[id as usize].kind {
+            Kind::Global(n) if !self.setup.globals.contains(n) && !names::is_stream(n) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    /// Has to be called before writing to an object.
+    pub fn changes(&mut self, id: u32) -> Res<()> {
+        if let Some(name) = self.lone_global(id) {
+            if self.called_out {
+                return Err(one_sided(&name));
+            }
+            self.changed_alone.insert(name);
+        }
+        Ok(())
+    }
+
     /// Objects standing for the global variables that both sides have.
     fn common_globals(&mut self) -> Res<Vec<(String, u32)>> {
         let mut found: Vec<(String, String)> =
-            self.m.globals.iter().filter(|(_, g)| !g.constant).map(|(n, _)| (names::plain(n), n.clone())).filter(|(p, _)| self.setup.globals.contains(p)).collect();
+            self.m.globals.iter().filter(|(_, g)| !g.constant).map(|(n, _)| (self.m.plain_name(n), n.clone())).filter(|(p, _)| self.setup.globals.contains(p)).collect();
         found.sort();
         let mut out = vec![];
         for (plain, name) in found {
@@ -141,6 +164,11 @@ impl Exec<'_> {
         if st.caller_poison.is_some() {
             return Err("calling other code after storing an undefined value".into());
         }
+        // The other side has no such variable to compare with.
+        if let Some(name) = self.changed_alone.first() {
+            return Err(one_sided(name));
+        }
+        self.called_out = true;
         let mut out: Vec<Dynamic> = vec![st.history.clone().into(), st.caller.clone().into()];
         for (_, id) in self.common_globals()? {
             self.contents(id, st, &mut out)?;
@@ -160,6 +188,12 @@ impl Exec<'_> {
         st.caller = uf("memory after", &[&h], &bytes_sort()).as_array().unwrap();
         for (name, id) in self.common_globals()? {
             self.unknown_contents(&format!("global {name} after"), id, &h, st);
+        }
+        // Functions elsewhere, or others in this file, may change these as well.
+        for id in 0..self.objects.len() as u32 {
+            if let Some(name) = self.lone_global(id) {
+                self.unknown_contents(&format!("global {name} after"), id, &h, st);
+            }
         }
         for (k, s) in self.shared.clone().into_iter().enumerate() {
             if s.writable && self.objects[s.id as usize].kind != Kind::Constant {
@@ -246,13 +280,14 @@ impl Exec<'_> {
             self.outgoing(a, !promised(|a| a.readonly), st, &mut all)?;
         }
         let shown = all.iter().filter_map(|a| a.as_bv()).filter(|b| b.get_size() <= 64).collect();
+        let noreturn = call.noreturn || callee.is_some_and(|f| f.attrs.noreturn);
         let (pure, readonly) = callee.map_or((false, false), |f| (f.attrs.pure, f.attrs.readonly));
         self.notes.insert(format!("{name} does the same when either side calls it"));
-        if pure {
+        if pure && !noreturn {
             return if call.ret == Type::Void { Ok(None) } else { self.unknown_result(&format!("result of {name}"), &call.ret, &all).map(Some) };
         }
         all.extend(self.visible(st)?);
-        self.log.push(Event { cond: st.path.cond(), what: format!("call {name}"), args: shown });
+        self.log.push(Event { cond: st.path.cond(), guard: tt(), what: format!("call {name}"), args: shown });
         st.history = uf_bv(&format!("event call {name}"), &terms(&all), 64);
         self.effects = true;
         self.outside = true;
@@ -285,7 +320,7 @@ impl Exec<'_> {
         }
         let shown = all.iter().filter_map(|a| a.as_bv()).filter(|b| b.get_size() <= 64).collect();
         all.extend(self.visible(st)?);
-        self.log.push(Event { cond: st.path.cond(), what: what.into(), args: shown });
+        self.log.push(Event { cond: st.path.cond(), guard: tt(), what: what.into(), args: shown });
         st.history = uf_bv(&format!("event {what}"), &terms(&all), 64);
         self.effects = true;
         self.outside = true;
@@ -306,7 +341,7 @@ impl Exec<'_> {
         }
         let what = if write.is_some() { "volatile write" } else { "volatile read" };
         let shown = all[1..].iter().filter_map(|a| a.as_bv()).collect();
-        self.log.push(Event { cond: st.path.cond(), what: what.into(), args: shown });
+        self.log.push(Event { cond: st.path.cond(), guard: tt(), what: what.into(), args: shown });
         st.history = uf_bv(&format!("event {what} {n}"), &terms(&all), 64);
         self.effects = true;
         self.outside = true;
@@ -327,8 +362,8 @@ impl Exec<'_> {
     }
 }
 
-/// Whether two objects cannot share or touch any address.
+/// Whether two objects share no address. One may end where the other starts.
 pub fn separate(a: (&BV, &BV), b: (&BV, &BV)) -> Bool {
-    let before = |x: (&BV, &BV), y: (&BV, &BV)| ult(&add(x.0, x.1), y.0);
+    let before = |x: (&BV, &BV), y: (&BV, &BV)| and(&ult(x.0, y.0), &ule(&add(x.0, x.1), y.0));
     or(&before(a, b), &before(b, a))
 }
