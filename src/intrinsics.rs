@@ -75,8 +75,11 @@ impl Exec<'_> {
             "lifetime.start" | "lifetime.end" => {
                 if let Some(Val::Ptr(p)) = args.last()
                     && let [Target { base: Base::Object(id), .. }] = p.targets.as_slice()
-                        && let Some(Content { data: Data::Cells(cells), .. }) = st.objects.get_mut(id) {
-                            *cells = std::rc::Rc::new(vec![Cell::undef(); cells.len()]);
+                        && let Some(content) = st.objects.get_mut(id) {
+                            match &mut content.data {
+                                Data::Cells(cells) => *cells = std::rc::Rc::new(vec![Cell::undef(); cells.len()]),
+                                Data::Bytes { init, .. } => *init = flags(false),
+                            }
                         }
                 return Ok(Some(None));
             }
@@ -91,6 +94,9 @@ impl Exec<'_> {
             _ => {}
         }
 
+        if args.iter().any(|a| matches!(a, Val::Agg(_))) {
+            return self.vector_intrinsic(&base, call, args, st).map(Some);
+        }
         let mut ints = vec![];
         let mut poison = ff();
         for a in args {
@@ -281,6 +287,7 @@ impl Exec<'_> {
                     return Err("memory operation of variable length here".into());
                 }
                 self.effects = true;
+                self.outside = true;
                 st.path.push(&or(&eq(n, &u64c(0)), &uf_bool("valid range", &[&t.off, n])));
                 ((st.caller.clone(), flags(true)), t.off.clone())
             }

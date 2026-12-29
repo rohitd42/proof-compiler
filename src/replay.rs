@@ -6,12 +6,14 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::ffi::CString;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const RUN_COMMAND: &str = "__run-native";
 const PAGE: u64 = 4096;
+/// Bytes a function may print.
+const MAX_OUTPUT: u64 = 1 << 16;
 const SECONDS_PER_INPUT: u32 = 2;
 pub const MAX_ARGS: usize = 6;
 pub const MAX_FLOATS: usize = 8;
@@ -30,7 +32,8 @@ pub struct Input {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Native {
-    Returned { value: u64, memory: Vec<u8> },
+    /// `output` holds the complete lines written to standard output.
+    Returned { value: u64, memory: Vec<u8>, output: Vec<u8> },
     Aborted,
     Crashed(i32),
     TimedOut,
@@ -68,12 +71,19 @@ pub fn run(exe: &Path, lib: &Path, symbol: &str, inputs: &[Input]) -> Result<Vec
     Ok(results)
 }
 
+/// How many bytes follow, and then those.
+fn bytes<'a>(w: &mut impl Iterator<Item = &'a str>) -> Option<Vec<u8>> {
+    let n = w.next()?.parse().ok()?;
+    (0..n).map(|_| w.next()?.parse().ok()).collect()
+}
+
 fn parse_result(line: &str) -> Option<Native> {
     let mut w = line.split(' ');
     Some(match w.next()? {
         "returned" => Native::Returned {
             value: w.next()?.parse().ok()?,
-            memory: w.map(|b| b.parse().ok()).collect::<Option<_>>()?,
+            memory: bytes(&mut w)?,
+            output: bytes(&mut w)?,
         },
         "aborted" => Native::Aborted,
         "crashed" => Native::Crashed(w.next()?.parse().ok()?),
@@ -88,7 +98,7 @@ pub fn runner_main(lib: &str, symbol: &str) -> Result<()> {
     let sym = CString::new(symbol)?;
     // SAFETY: both strings are valid and NUL terminated.
     let f = unsafe {
-        let h = libc::dlopen(lib.as_ptr(), libc::RTLD_NOW);
+        let h = libc::dlopen(lib.as_ptr(), libc::RTLD_LAZY);
         if h.is_null() {
             bail!("cannot load the compiled library");
         }
@@ -128,15 +138,20 @@ fn run_one(f: *mut libc::c_void, input: &Input) -> Result<String> {
         if libc::pipe(fds.as_mut_ptr()) != 0 {
             bail!("pipe failed");
         }
+        let text = libc::memfd_create(c"output".as_ptr(), 0);
+        if text < 0 {
+            bail!("cannot capture output");
+        }
         let pid = libc::fork();
         if pid < 0 {
             bail!("fork failed");
         }
         if pid == 0 {
             libc::close(fds[0]);
-            child(f, input, fds[1]);
+            child(f, input, fds[1], text);
         }
         libc::close(fds[1]);
+        let mut text: std::fs::File = std::os::fd::FromRawFd::from_raw_fd(text);
         let mut buf = vec![];
         let read = std::os::fd::FromRawFd::from_raw_fd(fds[0]);
         let mut read: std::fs::File = read;
@@ -154,18 +169,25 @@ fn run_one(f: *mut libc::c_void, input: &Input) -> Result<String> {
             bail!("could not set up memory for the call");
         }
         let value = u64::from_le_bytes(buf[..8].try_into().unwrap());
-        let mem: String = buf[8..].iter().map(|b| format!(" {b}")).collect();
-        Ok(format!("returned {value}{mem}"))
+        text.seek(SeekFrom::Start(0))?;
+        let mut output = vec![];
+        text.read_to_end(&mut output)?;
+        // Some languages keep an unfinished line to themselves until they exit.
+        output.truncate(output.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+        let list = |bs: &[u8]| bs.iter().fold(format!(" {}", bs.len()), |s, b| s + &format!(" {b}"));
+        Ok(format!("returned {value}{}{}", list(&buf[8..]), list(&output)))
     }
 }
 
-unsafe fn child(f: *mut libc::c_void, input: &Input, out: i32) -> ! {
+unsafe fn child(f: *mut libc::c_void, input: &Input, out: i32, text: i32) -> ! {
     unsafe {
         libc::alarm(SECONDS_PER_INPUT);
         // Crashing is an expected outcome: do not leave core dumps behind.
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
-        libc::dup2(null, 1);
+        libc::dup2(text, 1);
+        let most = libc::rlimit { rlim_cur: MAX_OUTPUT, rlim_max: MAX_OUTPUT };
+        libc::setrlimit(libc::RLIMIT_FSIZE, &most);
         libc::dup2(null, 2);
         let mut pages: Vec<u64> = input.memory.iter().map(|(a, _)| a / PAGE).collect();
         pages.sort_unstable();
@@ -191,6 +213,7 @@ unsafe fn child(f: *mut libc::c_void, input: &Input, out: i32) -> ! {
             let f: F<u64> = std::mem::transmute(f);
             f(a(0), a(1), a(2), a(3), a(4), a(5), x(0), x(1), x(2), x(3), x(4), x(5), x(6), x(7))
         };
+        libc::fflush(std::ptr::null_mut());
         let mut buf = value.to_le_bytes().to_vec();
         buf.extend(input.memory.iter().map(|&(a, _)| (a as *const u8).read_volatile()));
         let n = libc::write(out, buf.as_ptr().cast(), buf.len());

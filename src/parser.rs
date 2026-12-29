@@ -252,6 +252,12 @@ impl<'a> Cursor<'a> {
             "noundef" => a.noundef = true,
             "nonnull" => a.nonnull = true,
             "noalias" => a.noalias = true,
+            "readonly" | "readnone" => a.readonly = true,
+            "nocapture" => a.uncaptured = true,
+            "captures" => {
+                a.uncaptured = matches!(self.peek_at(1), Some(Tok::Word(w)) if w == "none") && self.peek_at(2) == Some(&Tok::P(')'));
+                self.skip_group();
+            }
             "signext" => a.signext = true,
             "zeroext" => a.zeroext = true,
             "noreturn" => a.noreturn = true,
@@ -271,6 +277,10 @@ impl<'a> Cursor<'a> {
             "range" => a.range = Some(self.range_group()?),
             "byval" | "sret" | "inalloca" | "preallocated" | "byref" | "swiftself" | "swifterror" | "nest" | "inreg" => {
                 a.passing = Some(w.into());
+                if w == "byval" && self.eat_p('(') {
+                    a.byval = Some(self.ty()?);
+                    self.expect_p(')')?;
+                }
                 self.skip_group();
             }
             "cc" => a.convention = Some(format!("cc {}", self.number()?)),
@@ -329,8 +339,7 @@ impl<'a> Cursor<'a> {
                     self.expect_p('>')?;
                     Value::Agg(v)
                 } else {
-                    self.typed_list('>')?;
-                    Value::Unsupported("vector constant".into())
+                    Value::Agg(self.typed_list('>')?)
                 }
             }
             Tok::Word(w) => match w.as_str() {
@@ -340,6 +349,12 @@ impl<'a> Cursor<'a> {
                 "undef" => Value::Undef,
                 "poison" => Value::Poison,
                 "zeroinitializer" => Value::Zero,
+                "splat" => {
+                    self.expect_p('(')?;
+                    let v = self.typed()?;
+                    self.expect_p(')')?;
+                    Value::Splat(Box::new(v))
+                }
                 w if self.is_p('(') || w == "getelementptr" || is_const_flag_op(w) => {
                     {
                         let op = self.const_expr(w)?;
@@ -480,7 +495,7 @@ impl<'a> Cursor<'a> {
             }
             self.eat_p(',');
         }
-        Ok(Op::Call(Box::new(Call { ret, ret_attrs, callee, args, noreturn: false, fast })))
+        Ok(Op::Call(Box::new(Call { ret, ret_attrs, callee, args, noreturn: false, nounwind: false, fast })))
     }
 
     /// Reads trailing `, align N` and `, !kind !N` annotations of a load or store.
@@ -506,6 +521,19 @@ impl<'a> Cursor<'a> {
             }
         }
         (align, noundef, nonnull, range)
+    }
+
+    fn how(&mut self) -> How {
+        let atomic = self.eat_word("atomic");
+        let volatile = self.eat_word("volatile");
+        How { volatile, order: atomic.then(|| self.order()) }
+    }
+
+    /// The memory orderings named in the rest of the statement.
+    fn order(&self) -> String {
+        let known = ["unordered", "monotonic", "acquire", "release", "acq_rel", "seq_cst"];
+        let words = self.toks[self.pos.min(self.toks.len())..].iter().filter_map(|t| if let Tok::Word(w) = &t.tok { Some(w.as_str()) } else { None });
+        words.filter(|w| known.contains(w)).collect::<Vec<_>>().join(" ")
     }
 
     fn op(&mut self) -> Res<Op> {
@@ -575,7 +603,7 @@ impl<'a> Cursor<'a> {
                 self.expect_p(',')?;
                 Op::Fcmp(p, f, t, a, self.value()?)
             }
-            "fence" => Op::Nop,
+            "fence" => Op::Fence(self.order()),
             "atomicrmw" => {
                 if self.is_word("volatile") {
                     return Err("volatile access".into());
@@ -597,10 +625,10 @@ impl<'a> Cursor<'a> {
                 let (_, ptr) = self.typed()?;
                 self.expect_p(',')?;
                 let (ty, value) = self.typed()?;
-                Op::AtomicRmw { op, ptr, ty, value }
+                Op::AtomicRmw { op, ptr, ty, value, order: self.order() }
             }
             "cmpxchg" => {
-                self.eat_word("weak");
+                let weak = self.eat_word("weak");
                 if self.is_word("volatile") {
                     return Err("volatile access".into());
                 }
@@ -608,7 +636,8 @@ impl<'a> Cursor<'a> {
                 self.expect_p(',')?;
                 let (ty, expected) = self.typed()?;
                 self.expect_p(',')?;
-                Op::CmpXchg { ptr, ty, expected, new: self.typed()?.1 }
+                let new = self.typed()?.1;
+                Op::CmpXchg { ptr, ty, expected, new, weak, order: self.order() }
             }
             "select" => {
                 self.fast();
@@ -641,25 +670,19 @@ impl<'a> Cursor<'a> {
                 self.gep(f)?
             }
             "load" => {
-                let atomic = self.eat_word("atomic");
-                if self.is_word("volatile") {
-                    return Err("volatile access".into());
-                }
+                let access = self.how();
                 let ty = self.ty()?;
                 self.expect_p(',')?;
                 let (_, ptr) = self.typed()?;
                 let (align, noundef, nonnull, range) = self.memory_tail();
-                Op::Load { atomic, ty, ptr, align, noundef, nonnull, range }
+                Op::Load { access, ty, ptr, align, noundef, nonnull, range }
             }
             "store" => {
-                let atomic = self.eat_word("atomic");
-                if self.is_word("volatile") {
-                    return Err("volatile access".into());
-                }
+                let access = self.how();
                 let (ty, value) = self.typed()?;
                 self.expect_p(',')?;
                 let (_, ptr) = self.typed()?;
-                Op::Store { atomic, ty, value, ptr, align: self.memory_tail().0 }
+                Op::Store { access, ty, value, ptr, align: self.memory_tail().0 }
             }
             "alloca" => {
                 let ty = self.ty()?;
@@ -679,6 +702,34 @@ impl<'a> Cursor<'a> {
                 self.call()?
             }
             "call" => self.call()?,
+            "invoke" => {
+                let op = self.call()?;
+                let Op::Call(call) = op else { return Ok(op) };
+                while !self.is_word("to") {
+                    self.next()?;
+                }
+                self.pos += 1;
+                let normal = self.label()?;
+                if !self.eat_word("unwind") {
+                    return Err("expected 'unwind'".into());
+                }
+                Op::Invoke(call, normal, self.label()?)
+            }
+            "landingpad" => Op::LandingPad(self.ty()?),
+            "resume" => Op::Resume,
+            "extractelement" => {
+                let v = self.typed()?;
+                self.expect_p(',')?;
+                Op::ExtractElement(v, self.typed()?)
+            }
+            "insertelement" | "shufflevector" => {
+                let a = self.typed()?;
+                self.expect_p(',')?;
+                let b = self.typed()?;
+                self.expect_p(',')?;
+                let c = self.typed()?;
+                if w == "insertelement" { Op::InsertElement(a, b, c) } else { Op::Shuffle(a, b, c) }
+            }
             "extractvalue" => {
                 let v = self.typed()?;
                 Op::ExtractValue(v, self.indices()?)
@@ -852,7 +903,12 @@ fn attrs_in(toks: &[Token]) -> FnAttrs {
         let at = |n: usize| toks.get(i + n).map(|t| &t.tok);
         match w.as_str() {
             "noreturn" => a.noreturn = true,
-            "memory" => a.pure = at(2) == Some(&Tok::Word("none".into())) && at(3) == Some(&Tok::P(')')),
+            "nounwind" => a.nounwind = true,
+            "memory" => {
+                let only = |w: &str| at(2) == Some(&Tok::Word(w.into())) && at(3) == Some(&Tok::P(')'));
+                a.pure = only("none");
+                a.readonly = a.pure || only("read");
+            }
             "allockind" => {
                 if let Some(Tok::Str(s)) = at(2) {
                     a.allockind = Some(String::from_utf8_lossy(s).into_owned());
@@ -1078,8 +1134,9 @@ fn function_body(mut f: Function, body: &[&[Token]], header: Cursor, groups: &Ha
                 c.pos = 2;
             }
             let mut op = c.op().unwrap_or_else(Op::Unsupported);
-            if let Op::Call(call) = &mut op {
-                call.noreturn = c.fn_attrs(groups).noreturn;
+            if let Op::Call(call) | Op::Invoke(call, ..) = &mut op {
+                let a = c.fn_attrs(groups);
+                (call.noreturn, call.nounwind) = (a.noreturn, a.nounwind);
             }
             f.blocks.last_mut().unwrap().insts.push(Inst { dst, op });
         }

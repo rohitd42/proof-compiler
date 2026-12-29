@@ -82,6 +82,7 @@ fn value_regs(v: &Value, out: &mut BTreeSet<Reg>) {
         Value::Reg(r) => {
             out.insert(*r);
         }
+        Value::Splat(v) => value_regs(&v.1, out),
         Value::Agg(vs) => vs.iter().for_each(|(_, v)| value_regs(v, out)),
         _ => {}
     }
@@ -104,7 +105,7 @@ fn op_regs(op: &Op, out: &mut BTreeSet<Reg>) {
             add(expected);
             add(new);
         }
-        Op::Select(a, b, c) => {
+        Op::Select(a, b, c) | Op::InsertElement(a, b, c) | Op::Shuffle(a, b, c) => {
             add(&a.1);
             add(&b.1);
             add(&c.1);
@@ -124,11 +125,15 @@ fn op_regs(op: &Op, out: &mut BTreeSet<Reg>) {
                 add(&c.1);
             }
         }
-        Op::Call(c) => {
+        Op::Call(c) | Op::Invoke(c, ..) => {
             add(&c.callee);
             c.args.iter().for_each(|a| add(&a.2));
         }
         Op::ExtractValue(v, _) => add(&v.1),
+        Op::ExtractElement(a, b) => {
+            add(&a.1);
+            add(&b.1);
+        }
         Op::InsertValue(a, b, _) => {
             add(&a.1);
             add(&b.1);
@@ -137,7 +142,7 @@ fn op_regs(op: &Op, out: &mut BTreeSet<Reg>) {
         Op::Switch(v, ..) => add(&v.1),
         Op::Ret(Some(v)) => add(&v.1),
         // Phi operands are read on the incoming edge, handled separately.
-        Op::Phi(..) | Op::Br(_) | Op::Ret(None) | Op::Unreachable | Op::Nop | Op::Unsupported(_) => {}
+        Op::Phi(..) | Op::Fence(_) | Op::LandingPad(_) | Op::Resume | Op::Br(_) | Op::Ret(None) | Op::Unreachable | Op::Nop | Op::Unsupported(_) => {}
     }
 }
 
@@ -194,6 +199,18 @@ impl Cfg {
     }
 
     /// Loop heads in program order, outer loops before the loops inside them.
+    /// The blocks of the loop headed by `head`.
+    pub fn loop_blocks(&self, head: usize) -> BTreeSet<usize> {
+        fn find(elems: &[Elem], head: usize) -> Option<&BTreeSet<usize>> {
+            elems.iter().find_map(|e| match e {
+                Elem::Loop { head: h, blocks, .. } if *h == head => Some(&**blocks),
+                Elem::Loop { body, .. } => find(body, head),
+                Elem::Block(_) => None,
+            })
+        }
+        find(&self.order, head).cloned().unwrap_or_default()
+    }
+
     pub fn loop_heads(&self) -> Vec<usize> {
         fn walk(elems: &[Elem], out: &mut Vec<usize>) {
             for e in elems {

@@ -52,7 +52,7 @@ impl Compared {
             (Val::Agg(v), Val::Agg(w)) => {
                 let types: Vec<Type> = match x[0].m.resolve(ty).clone() {
                     Type::Struct { fields, .. } => fields,
-                    Type::Array(t, n) => vec![*t; n as usize],
+                    Type::Array(t, n) | Type::Vector(t, n) => vec![*t; n as usize],
                     t => return Err(format!("comparing type {t}")),
                 };
                 for ((v, w), t) in v.iter().zip(w).zip(&types) {
@@ -93,14 +93,22 @@ impl Compared {
 
     fn one_sided(&mut self, c: &Bool, kind: &Kind) {
         match kind {
-            Kind::Heap(_) => self.differ(c),
-            _ => self.problem.push((c.clone(), "returning the address of its own data".into())),
+            Kind::Heap(_) | Kind::Constant | Kind::Global(_) | Kind::Function(_) => self.differ(c),
+            Kind::Stack => self.problem.push((c.clone(), "returning the address of its own data".into())),
         }
     }
 
     fn objects(&mut self, x: Sides, when: &Bool, i: u32, j: u32) -> Res<()> {
         match (&x[0].objects[i as usize].kind, &x[1].objects[j as usize].kind) {
-            (Kind::Heap(_), Kind::Heap(_)) => {}
+            // Two constants are as good as equal if they hold the same.
+            (Kind::Heap(_), Kind::Heap(_)) | (Kind::Constant, Kind::Constant) => {}
+            (Kind::Function(a), Kind::Function(b)) => {
+                let (a, b) = (x[0].common_name(a), x[1].common_name(b));
+                if a.is_none() || a != b {
+                    self.problem.push((when.clone(), "returning the address of a function not known to be equal".into()));
+                }
+                return Ok(());
+            }
             (Kind::Global(a), Kind::Global(b)) if a == b => return Ok(()),
             _ => {
                 self.problem.push((when.clone(), "returning the address of its own data".into()));
@@ -121,8 +129,9 @@ impl Compared {
         while let Some((when, i, j)) = self.matched.get(next).cloned() {
             next += 1;
             // One object cannot stand for two different ones.
+            let constant = x[0].objects[i as usize].kind == Kind::Constant;
             for (c, k, l) in &self.matched[..next - 1] {
-                if (*k == i) != (*l == j) {
+                if !constant && (*k == i) != (*l == j) {
                     let c = and(&when, c);
                     self.differ = or(&self.differ, &c);
                 }
@@ -228,7 +237,14 @@ impl Compared {
                 (Some(_), Some(_)) => return Err(format!("global variable {name} has different sizes")),
                 // Streams the C library owns need not be declared by both.
                 _ if ["stdin", "stdout", "stderr"].contains(&name.as_str()) => {}
-                _ => return Err(format!("global variable {name} exists on one side only")),
+                // Private to one side: harmless as long as it stays as it was.
+                (Some((d, n)), None) | (None, Some((d, n))) => {
+                    let mut change = Compared::new();
+                    change.contents(x, when, &d, &global_contents(&name, n).data, Some(&u64c(n)))?;
+                    let why = format!("changing global variable {name}, which exists on one side only,");
+                    self.problem.push((or(&change.differ, &change.undef), why));
+                }
+                (None, None) => {}
             }
         }
         Ok(())

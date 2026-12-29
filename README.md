@@ -47,7 +47,7 @@ difference; `--ignore-undefined` skips those inputs.
 
 Some proofs print a line starting with `assuming`. Those are promises in a
 function's signature, such as a Rust reference never being null, or facts about the
-surroundings, such as no other thread interfering. The claim holds only where they do.
+surroundings, such as memory not running out. The claim holds only where they do.
 
 ## What it covers
 
@@ -56,6 +56,9 @@ surroundings, such as no other thread interfering. The claim holds only where th
   checks that one iteration keeps that relation and both sides take the same next
   step. Two functions that both run forever count as equal. When no relation is found,
   the answer is `PROVED UP TO N` with the reason.
+- **Loops that do not match one to one** can be proven too: one side unrolled or
+  vectorised, a loop against a formula (`0 + 1 + ... + (n-1)` against `n*(n-1)/2`), or
+  a loop that runs in the opposite order, when the order of its steps does not matter.
 - **Floats** follow IEEE 754, including rounding, infinities, signed zeros and NaN. All
   NaNs count as equal. `sin` and similar functions are only known to give the same
   result for the same input.
@@ -67,17 +70,30 @@ surroundings, such as no other thread interfering. The claim holds only where th
 - **Input and output** are a history of events, such as "read from file 0" or "write
   these bytes to file 1". Both sides must produce the same history, and what they read
   can be any function of it. `puts("hi")` equals printing `h`, `i` and a newline one
-  by one. A call to a function that neither file defines is an event too.
+  by one. A call to a function that neither file defines is an event too, and may
+  read and change any memory it can reach.
+- **`println!` and `printf`** are compared by the text they print, so
+  `println!("x = {x:>5}")` equals `printf("x = %5d\n", x)`.
+- **Threads:** atomic operations are events that other threads can see and respond to,
+  so both sides must perform the same ones in the same order. `--single-thread` assumes
+  there are no other threads. Data races are not looked for.
+- **Volatile** reads and writes must match one for one.
+- **Function pointers**, including Rust's `dyn` calls and callbacks passed in as
+  arguments, and **vectors** are followed. So are **exceptions** (`invoke` and
+  `landingpad`), though the built-in C++ setup compiles without them.
+- **Library code** such as Rust's `Vec` is included when a proof needs to look inside it.
 
 ## Install
 
-Linux, with Rust, clang and Z3's library (`apt install clang libz3-dev`):
+Linux, with Rust and clang (`apt install clang`):
 
 ```
 cargo install --git https://github.com/rohitd42/proof-compiler
 ```
 
-Add `--features download-z3` to fetch a prebuilt Z3 instead of using the system's.
+The build downloads a prebuilt [Z3](https://github.com/Z3Prover/z3/releases). To use
+the system's instead (`apt install libz3-dev`), add `--no-default-features`; versions
+before 4.15 prove less.
 
 ## Use
 
@@ -103,10 +119,14 @@ Put a `proof-compiler.toml` in the directory you run from:
 extensions = ["my"]
 # Must write textual LLVM IR to {output}.
 ir = ["mylangc", "--emit-llvm", "{input}", "-o", "{output}"]
+# Optional: like ir, but with the library functions the program uses included.
+whole = ["mylangc", "--emit-llvm", "--with-library", "{input}", "-o", "{output}"]
 # Optional: a shared library, so differences can be confirmed by running them.
 shared = ["mylangc", "--shared", "{input}", "-o", "{output}"]
 # Optional: runtime functions that do nothing a caller can see.
 ignore = ["mylang_marker"]
+# Optional: runtime functions that end the program, such as the panic handler.
+aborts = ["mylang_panic"]
 ```
 
 For a language built on MLIR, lower to the LLVM dialect and finish with
@@ -119,15 +139,17 @@ attribute or as `malloc`, `calloc`, `realloc` and `free`.
 
 ## Limits
 
-- These give `UNKNOWN`: vectors, threads, volatile access, function pointers, and
-  exception unwinding.
-- Rust's `println!` also gives `UNKNOWN`, because it goes through function pointers in
-  the standard library. Direct calls such as `putchar` or `write` work.
-- Rust code that uses `Vec` usually needs `--opt-level 2`, so that the library code is
-  inlined.
-- Induction needs loops that correspond. A loop against a formula, or against a loop
-  that does the work in another order, is only proven up to a bound.
-- Functions with side effects are never run to confirm a difference.
+- No tool can decide equality for all programs, so some equal functions will always end
+  in `UNKNOWN` or `PROVED UP TO N`.
+- Loops that do different work each round, such as filling a list and then adding it up
+  against adding directly, are usually only proven up to a bound.
+- Inline assembly gives `UNKNOWN`.
+- Two sides that use atomics differently, but where no other thread could tell, are not
+  proven without `--single-thread`.
+- Printed numbers are compared by value and layout. When the languages spell a value
+  differently, as with `NaN` and `nan`, that is reported as a difference. A few layouts
+  that happen to print the same text give `UNKNOWN`.
+- Functions with side effects other than printing are never run to confirm a difference.
 - Where LLVM leaves a float result open, such as the sign of `min(+0, -0)`, both sides
   are taken to choose the same.
 - Heavy arithmetic, such as two different ways of multiplying 64-bit numbers, can
@@ -150,7 +172,7 @@ the model:
 - `tests/mutants.rs` breaks known-equal functions one token at a time. A broken
   version that still gets a proof must also behave the same when run.
 - `tests/pairs.rs` holds C and Rust pairs with known answers, and traps for induction:
-  functions that differ only after 100 iterations, or only in whether they end.
+  functions that differ only after many iterations, or only in whether they end.
 
 ```
 cargo test --release

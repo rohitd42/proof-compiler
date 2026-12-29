@@ -42,11 +42,6 @@ fn extended_equal_pairs_at_o1() {
     let reports = run("extended_equal", "1", &options());
     assert_eq!(reports.len(), 36);
     for (name, r) in reports {
-        if name == "heap_squares" {
-            // Rust's allocation code is only inlined from -O2.
-            assert!(matches!(r.verdict, Verdict::Unknown(_)));
-            continue;
-        }
         assert_eq!(r.verdict, Verdict::Proved, "{name}: {:?}", r.limit);
         assert!(!name.starts_with("loop") && !name.starts_with("recursive") || r.by_induction, "{name}");
     }
@@ -148,4 +143,110 @@ fn traps_are_not_proven() {
     for (name, r) in reports {
         assert_ne!(r.verdict, Verdict::Proved, "{name}");
     }
+}
+
+fn proven(v: &Verdict) -> bool {
+    matches!(v, Verdict::Proved | Verdict::ProvedUpTo(_))
+}
+
+fn features_at(opt: &str) {
+    let reports = run("features", opt, &options());
+    assert_eq!(reports.len(), 33);
+    for (name, r) in reports {
+        if name.starts_with("same") {
+            assert_eq!(r.verdict, Verdict::Proved, "{name} at -O{opt}");
+        } else {
+            assert!(!proven(&r.verdict), "{name} at -O{opt}: {:?}", r.verdict);
+        }
+        // Printing is harmless, so these are run for real.
+        if ["different_print", "different_side", "different_marks", "different_nan"].contains(&name.as_str()) {
+            let Verdict::Different(c) = &r.verdict else { panic!("{name}: {:?}", r.verdict) };
+            assert_eq!(c.unconfirmed, None, "{name}");
+            assert_ne!(c.results[0], c.results[1], "{name}");
+        }
+    }
+}
+
+/// Function pointers, threads, volatile memory, printing, shared local data.
+#[test]
+fn features_at_o1() {
+    features_at("1");
+}
+
+#[test]
+fn features_at_o2() {
+    features_at("2");
+}
+
+fn some_loops(prefix: &str, count: usize, seconds: u64) -> BTreeMap<String, Report> {
+    let [a, b] = ["pairs/loops.rs", "pairs/loops.c"].map(|f| compile(f, "1"));
+    let mut pairs = proof_compiler::suite::shared_functions(&a.module, &b.module);
+    pairs.retain(|p| p.0.starts_with(prefix));
+    assert_eq!(pairs.len(), count);
+    let _turn = turn();
+    check_pairs(&a, &b, pairs, &Options { timeout: std::time::Duration::from_secs(seconds), ..options() })
+}
+
+/// In opposite order, two at a time, or as a formula.
+#[test]
+fn loops_that_do_not_match_trip_for_trip() {
+    for (name, r) in some_loops("same", 9, 60) {
+        // Older solvers do not get far with products.
+        if name != "same_triangle" || cfg!(feature = "download-z3") {
+            assert_eq!(r.verdict, Verdict::Proved, "{name}: {:?}", r.limit);
+        }
+    }
+}
+
+/// Those rules must not claim too much.
+#[test]
+fn differences_far_out_are_not_missed() {
+    for (name, r) in some_loops("far", 8, 8) {
+        assert_ne!(r.verdict, Verdict::Proved, "{name}");
+    }
+}
+
+#[test]
+fn vectors() {
+    ir_pair("vectors", 5);
+}
+
+#[test]
+fn exceptions_and_integers_as_pointers() {
+    ir_pair("unwind", 4);
+}
+
+fn ir_pair(file: &str, count: usize) {
+    let [a, b] = ["a", "b"].map(|side| compile(&format!("pairs/{file}_{side}.ll"), "0"));
+    let _turn = turn();
+    let reports = check_programs(&a, &b, &options());
+    assert_eq!(reports.len(), count);
+    for (name, r) in reports {
+        assert_eq!(r.verdict == Verdict::Proved, name.starts_with("same"), "{name}: {:?}", r.verdict);
+    }
+}
+
+/// Plain loops against what clang's vectoriser makes of them.
+#[test]
+fn vectorised_loops() {
+    let [a, b] = ["pairs/vector_loops.c", "pairs/vector_loops.ll"].map(|f| compile(f, "1"));
+    let _turn = turn();
+    let reports = check_programs(&a, &b, &options());
+    assert_eq!(reports.len(), 3);
+    for (name, r) in reports {
+        assert_eq!(r.verdict, Verdict::Proved, "{name}: {:?}", r.limit);
+    }
+}
+
+/// Raising a flag before the data is there only matters to other threads.
+#[test]
+fn other_threads_are_ignored_only_on_request() {
+    let [a, b] = ["pairs/features.rs", "pairs/features.c"].map(|f| compile(f, "1"));
+    let pair = || vec![("different_publish".to_string(), "different_publish".to_string())];
+    let _turn = turn();
+    let Verdict::Unknown(why) = &check_pairs(&a, &b, pair(), &options())["different_publish"].verdict else { panic!("claims too much") };
+    assert!(why.contains("--single-thread"), "{why}");
+    let alone = check_pairs(&a, &b, pair(), &Options { single_thread: true, ..options() });
+    assert_eq!(alone["different_publish"].verdict, Verdict::Proved);
+    assert!(alone["different_publish"].assumptions.iter().any(|a| a.contains("other thread")));
 }

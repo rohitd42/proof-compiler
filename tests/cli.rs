@@ -48,12 +48,12 @@ fn different_exits_1_with_inputs() {
 #[test]
 fn unsupported_exits_2_with_reason() {
     let d = Dir::new(&[
-        ("a.c", "int f(int (*g)(int), int x) { return g(x); }"),
-        ("b.c", "int f(int (*g)(int), int x) { return g(x) + 0; }"),
+        ("a.c", "int f(int x) { __asm__(\"incl %0\" : \"+r\"(x)); return x; }"),
+        ("b.c", "int f(int x) { return x + 1; }"),
     ]);
     let (code, out) = d.check(&["a.c", "b.c"]);
     assert_eq!(code, 2, "{out}");
-    assert!(out.contains("function pointer") || out.contains("indirect"), "{out}");
+    assert!(out.contains("inline assembly"), "{out}");
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn output_is_part_of_the_answer() {
     let d = Dir::new(&[("a.c", puts), ("silent.c", "int f(int x) { return x; }")]);
     let (code, out) = d.check(&["a.c", "silent.c"]);
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("not confirmed by running"), "{out}");
+    assert!(out.contains("confirmed by running both"), "{out}");
 }
 
 #[test]

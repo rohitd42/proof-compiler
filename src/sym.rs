@@ -168,6 +168,22 @@ pub fn flag_of(a: &Array, at: &BV) -> Bool {
     a.select(at).as_bool().unwrap()
 }
 
+/// Whether `part` occurs in a formula.
+pub fn contains(root: &BV, part: &BV) -> bool {
+    let part = Dynamic::from_ast(part);
+    let mut seen = HashSet::new();
+    let mut todo = vec![Dynamic::from_ast(root)];
+    while let Some(a) = todo.pop() {
+        if a == part {
+            return true;
+        }
+        if seen.insert(a.clone()) && a.is_app() {
+            todo.extend(a.children());
+        }
+    }
+    false
+}
+
 /// Whether a formula contains a constant whose name starts with `prefix`.
 pub fn mentions(root: &dyn Ast, prefix: &str) -> bool {
     let mut seen = HashSet::new();

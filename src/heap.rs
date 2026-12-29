@@ -115,6 +115,7 @@ impl Exec<'_> {
                         continue;
                     }
                     self.effects = true;
+                    self.outside = true;
                     let cond = and(&st.path.cond(), &real);
                     self.log.push(Event { cond, what: "frees".into(), args: vec![t.off.clone()] });
                     let start = uf_bool("start of heap block", &[&t.off]);

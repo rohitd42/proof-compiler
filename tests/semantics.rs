@@ -81,7 +81,7 @@ fn compare(p: &Program, unwind: u32, inputs: usize, seed: u64) -> Tally {
                     let native = replay::run(&runner(), &lib, name, &calls).unwrap();
                     for ((args, want), got) in shown.iter().zip(&predictions).zip(native) {
                         let got = match narrow(&p.module, f, got) {
-                            Native::Returned { value, memory } => {
+                            Native::Returned { value, memory, .. } => {
                                 let value = (f.ret != Type::Void).then_some(u128::from(value));
                                 Predicted::Returned { value, memory }
                             }

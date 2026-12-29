@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use proof_compiler::equiv::{Options, Report, Side};
+use proof_compiler::equiv::{Options, Report};
 use proof_compiler::languages::{Languages, Program};
 use proof_compiler::suite;
 use std::collections::BTreeMap;
@@ -36,13 +36,7 @@ pub fn check_programs(a: &Program, b: &Program, opts: &Options) -> BTreeMap<Stri
 }
 
 pub fn check_pairs(a: &Program, b: &Program, pairs: Vec<suite::Pair>, opts: &Options) -> BTreeMap<String, Report> {
-    let (la, lb) = (|| a.library(), || b.library());
-    let reports = suite::check_all(
-        Side { label: "a", module: &a.module, function: "", library: Some(&la) },
-        Side { label: "b", module: &b.module, function: "", library: Some(&lb) },
-        &pairs,
-        opts,
-    );
+    let reports = suite::check_programs(a, b, ["a", "b"], &pairs, opts);
     pairs.into_iter().map(|p| p.0).zip(reports).collect()
 }
 

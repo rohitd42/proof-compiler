@@ -11,12 +11,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-const SWAPS: [(&str, &str); 27] = [
+const SWAPS: [(&str, &str); 42] = [
     (" + ", " - "), (" - ", " + "), (" < ", " <= "), (" > ", " >= "), (" >= ", " > "), (" == ", " != "),
     (" & ", " | "), (" | ", " & "), (" ^ ", " | "), (" << ", " >> "), (" >> ", " << "), (" && ", " || "),
     (" || ", " && "), (" ? ", " ? 1 + "), ("++", "--"), ("(int64_t)", ""), ("uint8_t i", "int8_t i"),
     ("0", "1"), ("1", "2"), ("8", "7"), ("p[1]", "p[0]"), ("else ", ""),
     (" * ", " + "), (" += ", " -= "), (" *= ", " += "), (" / ", " * "), ("s += ", "s = "),
+    // For loops that run backwards or in larger steps.
+    ("(n--)", "(n-- > 1)"), ("(n--)", "(n && n-- != 3)"), ("(n--)", "(n-- && n != 4)"), ("p[n]", "p[n / 2]"), ("p[n]", "p[n ^ 1]"),
+    ("p[i]", "p[i / 2]"), ("p[i]", "p[i ^ 1]"), ("+= p", "^= p"), ("^= p", "+= p"), ("s = 0", "s = n > 5"), ("= n;", "= n + (n == 6);"),
+    ("*= 3", "+= n * 3"), ("s += p", "s += s ^ p"), ("n * n", "n * (n ^ (n > 6))"), ("s = p[n]", "s = n"),
 ];
 
 /// Every single-token change, one mutant per function body it falls in.
@@ -119,6 +123,13 @@ fn broken_versions_are_caught() {
 fn broken_loops_floats_and_heap_code_are_caught() {
     let different = check_mutants("extended_equal", "uint32_t loop_sum", "loop_ recursive_ float_ heap_local", 100);
     assert!(different > 80, "only {different} mutants were told apart");
+}
+
+/// The same for loops that match in reverse, two at a time, or as a formula.
+#[test]
+fn broken_loops_in_another_order_are_caught() {
+    let different = check_mutants("loops", "uint32_t same_sum", "same_", 50);
+    assert!(different > 40, "only {different} mutants were told apart");
 }
 
 /// Returns how many broken versions were recognised as different.

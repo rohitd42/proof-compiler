@@ -19,10 +19,16 @@ pub const CONFIG_FILE: &str = "proof-compiler.toml";
 pub struct Language {
     pub extensions: Vec<String>,
     pub ir: Vec<String>,
+    /// Also compiles in the library functions used.
+    pub whole: Option<Vec<String>>,
     pub shared: Option<Vec<String>>,
     /// Calls to functions whose names contain one of these have no effect.
     #[serde(default)]
     pub ignore: Vec<String>,
+    /// Functions that never return and whose names contain one of these end the
+    /// program.
+    #[serde(default)]
+    pub aborts: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -72,17 +78,12 @@ impl Languages {
         }
         let (name, language) = self.for_file(file)?;
         let dir = tempfile::tempdir()?;
-        let ll = dir.path().join("out.ll");
-        run_compiler(&language.ir, file, &ll, opt)?;
-        let bytes = std::fs::read(&ll).with_context(|| format!("{name}: the compiler wrote no output"))?;
-        let mut module = parse_module(&String::from_utf8_lossy(&bytes))
-            .map_err(|e| anyhow!("reading the LLVM IR of {}: {e}", file.display()))?;
-        module.ignored_calls = language.ignore.clone();
+        let module = compile_module(name, language, &language.ir, file, &dir, opt)?;
         Ok(Program {
             language: name.into(),
             file: file.into(),
             module,
-            shared: language.shared.clone(),
+            definition: language.clone(),
             opt: opt.into(),
             dir,
             library: OnceLock::new(),
@@ -95,18 +96,35 @@ pub struct Program {
     pub language: String,
     pub file: PathBuf,
     pub module: Module,
-    shared: Option<Vec<String>>,
+    definition: Language,
     opt: String,
     dir: TempDir,
     library: OnceLock<Result<PathBuf, String>>,
 }
 
+fn compile_module(name: &str, language: &Language, command: &[String], file: &Path, dir: &TempDir, opt: &str) -> Result<Module> {
+    let ll = dir.path().join("out.ll");
+    run_compiler(command, file, &ll, opt)?;
+    let bytes = std::fs::read(&ll).with_context(|| format!("{name}: the compiler wrote no output"))?;
+    let mut module = parse_module(&String::from_utf8_lossy(&bytes)).map_err(|e| anyhow!("reading the LLVM IR of {}: {e}", file.display()))?;
+    module.ignored_calls = language.ignore.clone();
+    module.aborting_calls = language.aborts.clone();
+    Ok(module)
+}
+
 impl Program {
+    /// The same program with its library functions included, if the language can
+    /// do that.
+    pub fn whole(&self) -> Option<Result<Module>> {
+        let command = self.definition.whole.as_ref()?;
+        Some(compile_module(&self.language, &self.definition, command, &self.file, &self.dir, &self.opt))
+    }
+
     /// Builds the shared library the first time it is needed.
     pub fn library(&self) -> Result<PathBuf, String> {
         self.library
             .get_or_init(|| {
-                let command = self.shared.as_ref().ok_or_else(|| format!("{} has no 'shared' command", self.language))?;
+                let command = self.definition.shared.as_ref().ok_or_else(|| format!("{} has no 'shared' command", self.language))?;
                 let out = self.dir.path().join("out.so");
                 run_compiler(command, &self.file, &out, &self.opt)
                     .map_err(|_| format!("{} could not build a native library", self.language))?;

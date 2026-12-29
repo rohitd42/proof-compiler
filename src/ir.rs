@@ -53,6 +53,8 @@ pub enum Value {
     Zero,
     Bytes(Vec<u8>),
     Agg(Vec<(Type, Value)>),
+    /// A vector with the same value in every lane.
+    Splat(Box<Typed>),
     Global(String),
     Expr(Box<Op>),
     Unsupported(String),
@@ -68,6 +70,10 @@ pub struct Attrs {
     pub noundef: bool,
     pub nonnull: bool,
     pub noalias: bool,
+    /// Nothing is written through this pointer.
+    pub readonly: bool,
+    /// The callee keeps no copy of this pointer.
+    pub uncaptured: bool,
     pub signext: bool,
     pub zeroext: bool,
     pub noreturn: bool,
@@ -78,6 +84,8 @@ pub struct Attrs {
     pub allocalign: bool,
     /// `byval`, `sret` and similar attributes that change how an argument is passed.
     pub passing: Option<String>,
+    /// The type copied for a `byval` argument.
+    pub byval: Option<Type>,
     /// A calling convention other than the C one.
     pub convention: Option<String>,
 }
@@ -135,11 +143,21 @@ pub struct Call {
     pub callee: Value,
     pub args: Vec<(Type, Attrs, Value)>,
     pub noreturn: bool,
+    /// Never throws.
+    pub nounwind: bool,
     pub fast: Fast,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rmw { Xchg, Add, Sub, And, Nand, Or, Xor, Max, Min, UMax, UMin }
+
+/// What makes a memory access more than a plain one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct How {
+    pub volatile: bool,
+    /// The memory ordering of an atomic access.
+    pub order: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
@@ -147,18 +165,27 @@ pub enum Op {
     FNeg(Fast, Type, Value),
     FBin(FBin, Fast, Type, Value, Value),
     Fcmp(FPred, Fast, Type, Value, Value),
-    AtomicRmw { op: Rmw, ptr: Value, ty: Type, value: Value },
-    CmpXchg { ptr: Value, ty: Type, expected: Value, new: Value },
+    AtomicRmw { op: Rmw, ptr: Value, ty: Type, value: Value, order: String },
+    CmpXchg { ptr: Value, ty: Type, expected: Value, new: Value, weak: bool, order: String },
+    Fence(String),
     Icmp(Pred, Flags, Type, Value, Value),
     Cast(Cast, Flags, Type, Value, Type),
     Select(Typed, Typed, Typed),
     Freeze(Typed),
     Phi(Type, Vec<(Value, String)>),
     Gep(Flags, Type, Box<Typed>, Vec<Typed>),
-    Load { atomic: bool, ty: Type, ptr: Value, align: Option<u64>, noundef: bool, nonnull: bool, range: Option<Range> },
-    Store { atomic: bool, ty: Type, value: Value, ptr: Value, align: Option<u64> },
+    Load { access: How, ty: Type, ptr: Value, align: Option<u64>, noundef: bool, nonnull: bool, range: Option<Range> },
+    Store { access: How, ty: Type, value: Value, ptr: Value, align: Option<u64> },
     Alloca { ty: Type, count: Option<Typed>, align: Option<u64> },
     Call(Box<Call>),
+    /// A call that continues at the first label, or at the second if it throws.
+    Invoke(Box<Call>, String, String),
+    /// Where a thrown exception lands, giving a description of it.
+    LandingPad(Type),
+    Resume,
+    ExtractElement(Typed, Typed),
+    InsertElement(Typed, Typed, Typed),
+    Shuffle(Typed, Typed, Typed),
     ExtractValue(Typed, Vec<u64>),
     InsertValue(Typed, Typed, Vec<u64>),
     Br(String),
@@ -168,6 +195,15 @@ pub enum Op {
     Unreachable,
     Nop,
     Unsupported(String),
+}
+
+impl Op {
+    pub fn as_call(&self) -> Option<&Call> {
+        match self {
+            Op::Call(c) | Op::Invoke(c, ..) => Some(c),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -186,7 +222,7 @@ impl Block {
     pub fn successors(&self) -> Vec<&str> {
         match self.insts.last().map(|i| &i.op) {
             Some(Op::Br(t)) => vec![t],
-            Some(Op::CondBr(_, t, f)) => vec![t, f],
+            Some(Op::CondBr(_, t, f) | Op::Invoke(_, t, f)) => vec![t, f],
             Some(Op::Switch(_, d, cases)) => {
                 let mut out = vec![d.as_str()];
                 out.extend(cases.iter().map(|(_, t)| t.as_str()));
@@ -210,6 +246,10 @@ pub struct FnAttrs {
     pub noreturn: bool,
     /// Does not read or write any memory.
     pub pure: bool,
+    /// Does not write any memory the caller can see.
+    pub readonly: bool,
+    /// Never throws.
+    pub nounwind: bool,
     /// LLVM's description of an allocation function, such as `alloc,zeroed,aligned`.
     pub allockind: Option<String>,
     /// Which argument holds the size, and optionally the element count.
@@ -220,6 +260,8 @@ impl FnAttrs {
     pub fn merge(&mut self, o: &FnAttrs) {
         self.noreturn |= o.noreturn;
         self.pure |= o.pure;
+        self.readonly |= o.readonly;
+        self.nounwind |= o.nounwind;
         self.allockind = self.allockind.take().or_else(|| o.allockind.clone());
         self.allocsize = self.allocsize.or(o.allocsize);
     }
@@ -261,6 +303,8 @@ pub struct Module {
     /// Calls to functions whose names contain one of these do nothing. Set by the
     /// language configuration.
     pub ignored_calls: Vec<String>,
+    /// Functions that end the program, whatever else they do. Set likewise.
+    pub aborting_calls: Vec<String>,
 }
 
 fn round_up(n: u64, align: u64) -> u64 {
@@ -310,6 +354,7 @@ impl Module {
             Type::Ptr => 8,
             Type::Float(n) => u64::from(n.div_ceil(8)).next_power_of_two(),
             Type::Array(t, _) => self.align_of(t)?,
+            Type::Vector(..) => self.store_size(ty)?.next_power_of_two(),
             Type::Struct { packed: true, .. } => 1,
             Type::Struct { fields, .. } => {
                 let mut a = 1;
@@ -332,9 +377,19 @@ impl Module {
                 .size_of(t)?
                 .checked_mul(*n)
                 .ok_or_else(|| "array type too large".to_string())?,
+            Type::Vector(t, n) => (self.bits(t)? * n).div_ceil(8),
             t @ Type::Struct { fields, .. } => self.field_offset(t, fields.len())?,
             t => return Err(format!("layout of type {t}")),
         })
+    }
+
+    /// Width of a number or pointer, as packed in a vector.
+    pub fn bits(&self, ty: &Type) -> Result<u64, String> {
+        match self.resolve(ty) {
+            Type::Int(n) | Type::Float(n) => Ok(u64::from(*n)),
+            Type::Ptr => Ok(64),
+            t => Err(format!("vector of {t}")),
+        }
     }
 
     /// Distance between consecutive array elements of this type.

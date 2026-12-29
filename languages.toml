@@ -2,9 +2,13 @@
 # proof-compiler.toml in the same format.
 #
 # ir      compiles {input} to textual LLVM IR at {output}
+# whole   optional: like ir, but including the library functions the program uses;
+#         slower, so only run when a proof needs to look inside one
 # shared  optional: compiles {input} to a shared library at {output}, used to
 #         confirm differences by running them
 # ignore  optional: calls to functions whose names contain one of these do nothing
+# aborts  optional: functions that never return and whose names contain one of
+#         these end the program, whatever they do on the way
 # {opt}   optimisation level from --opt-level
 #
 # Vectorising and unrolling are off because they only make proofs slower.
@@ -12,8 +16,10 @@
 [language.rust]
 extensions = ["rs"]
 ir = ["rustc", "--edition=2021", "--crate-type=lib", "--crate-name=input", "--emit=llvm-ir", "-Copt-level={opt}", "-Coverflow-checks=on", "-Cpanic=abort", "-Ccodegen-units=1", "-Cno-vectorize-loops", "-Cno-vectorize-slp", "-Cllvm-args=-unroll-runtime=false", "-Awarnings", "{input}", "-o", "{output}"]
-shared = ["rustc", "--edition=2021", "--crate-type=cdylib", "--crate-name=input", "-Copt-level={opt}", "-Coverflow-checks=on", "-Cpanic=abort", "-Ccodegen-units=1", "-Awarnings", "{input}", "-o", "{output}"]
+whole = ["rustc", "--edition=2021", "--crate-type=cdylib", "--crate-name=input", "--emit=llvm-ir={output},link={output}.so", "-Clto=fat", "-Copt-level={opt}", "-Coverflow-checks=on", "-Cpanic=abort", "-Ccodegen-units=1", "-Cno-vectorize-loops", "-Cno-vectorize-slp", "-Cllvm-args=-unroll-runtime=false", "-Awarnings", "{input}"]
+shared = ["rustc", "--edition=2021", "--crate-type=cdylib", "-Crelro-level=partial", "--crate-name=input", "-Copt-level={opt}", "-Coverflow-checks=on", "-Cpanic=abort", "-Ccodegen-units=1", "-Awarnings", "{input}", "-o", "{output}"]
 ignore = ["__rust_no_alloc_shim_is_unstable"]
+aborts = ["9panicking", "handle_error", "handle_alloc_error"]
 
 [language.c]
 extensions = ["c"]

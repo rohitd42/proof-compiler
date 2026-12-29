@@ -9,6 +9,9 @@ use crate::float::{self, Floats};
 use crate::ir::*;
 use crate::memory::*;
 use crate::names;
+use crate::print;
+use crate::shared::Shared;
+use crate::vector::{lane, map, zip};
 use crate::sym::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -22,6 +25,8 @@ pub type Res<T> = Result<T, String>;
 
 /// Limit on executed blocks, so nested loops cannot unroll without end.
 const MAX_BLOCKS: usize = 30_000;
+
+const ALONE: &str = "no other thread interferes";
 
 /// A function already proven equal on both sides.
 #[derive(Clone, Debug)]
@@ -46,6 +51,8 @@ pub struct Outcome {
     pub accesses: Vec<Access>,
     /// States in which a cut point was reached.
     pub arrivals: BTreeMap<usize, Frame>,
+    /// Known to end in undefined behaviour, though a cut point comes first.
+    pub doomed: Bool,
 }
 
 /// A way to stop without returning, and what was done to the world before that.
@@ -73,6 +80,12 @@ pub struct Setup<'m> {
     pub proven: &'m HashMap<String, Known>,
     /// Functions that both sides call and neither defines.
     pub externals: &'m BTreeSet<String>,
+    /// Changeable global variables that both sides have, by plain name.
+    pub globals: &'m BTreeSet<String>,
+    /// Some code catches exceptions, so where they are thrown matters.
+    pub exceptions: bool,
+    /// Assume no other thread touches shared memory.
+    pub alone: bool,
     pub deadline: Instant,
     pub exact_floats: bool,
     /// Treat products and quotients of two unknowns as unknown functions of the
@@ -92,6 +105,12 @@ pub struct Unbounded {
     pub elsewhere: Option<String>,
 }
 
+impl Unbounded {
+    pub fn any(&self) -> bool {
+        !self.heads.is_empty() || self.elsewhere.is_some()
+    }
+}
+
 /// Something visible from outside, kept to explain differences.
 pub struct Event {
     pub cond: Bool,
@@ -106,8 +125,6 @@ pub struct Exec<'m> {
     /// Facts about values the executor invented.
     pub axioms: Vec<Bool>,
     pub accesses: Vec<Access>,
-    /// Some object's address was turned into a number.
-    pub exposed: bool,
     /// Some values were chosen arbitrarily, so a difference may not be real.
     pub nondet_used: bool,
     pub aborts: End,
@@ -119,12 +136,20 @@ pub struct Exec<'m> {
     pub floats: Floats,
     /// Heap objects whose address was stored where others can see it.
     pub escaped: BTreeSet<u32>,
+    /// Local objects handed to outside code, in the order that happened.
+    pub shared: Vec<Shared>,
+    /// Atomic operations were treated as events other threads take part in.
+    pub synced: bool,
+    /// Paths on which a call threw, on their way to whoever catches it.
+    pub thrown: Vec<State>,
     pub allocations: u32,
     pub log: Vec<Event>,
     /// Assumptions made along the way, in words.
     pub notes: BTreeSet<String>,
     /// Global variables, output, or freeing: effects besides memory accesses.
     pub effects: bool,
+    /// Some of that was more than printing.
+    pub outside: bool,
     /// The function calls itself and the call was summarised.
     pub recursed: bool,
     /// Some product or quotient was treated as an unknown function.
@@ -136,6 +161,8 @@ pub struct Exec<'m> {
     pub replay: Vec<u32>,
     /// Blocks of the outermost function where execution pauses.
     pub cuts: BTreeSet<usize>,
+    /// How many times to get to a cut before pausing there, if not once.
+    pub limits: BTreeMap<usize, u32>,
     globals: HashMap<String, u32>,
     cfgs: HashMap<String, Rc<Cfg>>,
     calls: Vec<String>,
@@ -157,6 +184,8 @@ struct Run<'f> {
     cfg: Rc<Cfg>,
     pending: Vec<Vec<Frame>>,
     arrivals: BTreeMap<usize, Vec<Frame>>,
+    /// Times each cut block was executed, not counting where this run resumed.
+    passed: BTreeMap<usize, i64>,
     returns: Option<(State, Option<Val>)>,
     /// Loops being executed, and whether leaving them depended on the input.
     loops: Vec<(Rc<BTreeSet<usize>>, bool)>,
@@ -189,7 +218,6 @@ impl<'m> Exec<'m> {
             objects: vec![],
             axioms: vec![],
             accesses: vec![],
-            exposed: false,
             nondet_used: false,
             aborts: End::never(),
             diverges: End::never(),
@@ -198,16 +226,21 @@ impl<'m> Exec<'m> {
             reused: BTreeSet::new(),
             floats: Floats::new(setup.exact_floats),
             escaped: BTreeSet::new(),
+            shared: vec![],
+            synced: false,
+            thrown: vec![],
             allocations: 0,
             log: vec![],
             notes: BTreeSet::new(),
             effects: false,
+            outside: false,
             recursed: false,
             opaque_used: false,
             unbounded: Unbounded::default(),
             made: vec![],
             replay: vec![],
             cuts: BTreeSet::new(),
+            limits: BTreeMap::new(),
             globals: HashMap::new(),
             cfgs: HashMap::new(),
             calls: vec![],
@@ -237,7 +270,13 @@ impl<'m> Exec<'m> {
             env[p.reg] = Some(a);
         }
         self.choices = "any";
-        self.segment(f, 0, Frame { st: State::new(), env })
+        let mut st = State::new();
+        for p in &f.params {
+            if let (Some(t), Some(Val::Ptr(at))) = (&p.attrs.byval, env[p.reg].clone()) {
+                env[p.reg] = Some(self.copy_of(t, p.attrs.align, &at, &mut st)?);
+            }
+        }
+        self.segment(f, 0, Frame { st, env })
     }
 
     /// Runs from a cut point until the function ends or reaches a cut point again.
@@ -249,6 +288,10 @@ impl<'m> Exec<'m> {
     fn segment(&mut self, f: &'m Function, at: usize, fr: Frame) -> Res<Outcome> {
         self.blocks_run = 0;
         let run = self.walk(f, at, fr)?;
+        // Nobody caught these: like a panic, that ends everything.
+        for st in std::mem::take(&mut self.thrown) {
+            self.aborts.add(&st, &tt());
+        }
         let live = self.cfg(f)?;
         let mut arrivals = BTreeMap::new();
         for (cut, frames) in run.arrivals {
@@ -269,12 +312,16 @@ impl<'m> Exec<'m> {
             gave_up: std::mem::take(&mut self.gave_up),
             accesses: std::mem::take(&mut self.accesses),
             arrivals,
+            doomed: ff(),
         })
     }
 
     fn walk(&mut self, f: &'m Function, at: usize, fr: Frame) -> Res<Run<'m>> {
         let cfg = self.cfg(f)?;
-        let mut run = Run { f, cfg: cfg.clone(), pending: vec![], arrivals: BTreeMap::new(), returns: None, loops: vec![] };
+        let mut run = Run { f, cfg: cfg.clone(), pending: vec![], arrivals: BTreeMap::new(), passed: BTreeMap::new(), returns: None, loops: vec![] };
+        if self.calls.is_empty() && self.cuts.contains(&at) {
+            run.passed.insert(at, -1);
+        }
         run.pending.resize_with(f.blocks.len(), Vec::new);
         run.pending[at].push(fr);
         self.calls.push(f.name.clone());
@@ -289,11 +336,15 @@ impl<'m> Exec<'m> {
             env[p.reg] = Some(a);
         }
         let first_local = self.made.len();
+        let first_thrown = self.thrown.len();
         let run = self.walk(f, 0, Frame { st, env })?;
         let locals: BTreeSet<u32> = self.made[first_local..].iter().copied().collect();
+        // Stack slots die with the function; using them later is undefined.
+        let objects = &self.objects;
+        let end = |st: &mut State| st.objects.retain(|id, _| !locals.contains(id) || objects[*id as usize].kind != Kind::Stack);
+        self.thrown[first_thrown..].iter_mut().for_each(end);
         Ok(run.returns.map(|(mut st, v)| {
-            // Stack slots die with the function; using them later is undefined.
-            st.objects.retain(|id, _| !locals.contains(id) || self.objects[*id as usize].kind != Kind::Stack);
+            end(&mut st);
             (st, v)
         }))
     }
@@ -353,6 +404,9 @@ impl<'m> Exec<'m> {
         if incoming.is_empty() {
             return Ok(());
         }
+        if self.calls.len() == 1 && self.cuts.contains(&b) {
+            *run.passed.entry(b).or_default() += 1;
+        }
         self.blocks_run += 1;
         if self.blocks_run > MAX_BLOCKS {
             return Err(format!("function too large to unroll ({MAX_BLOCKS} blocks)"));
@@ -395,7 +449,8 @@ impl<'m> Exec<'m> {
             out[inst.dst.ok_or("phi without a result")?] = Some(v);
         }
         let fr = Frame { st, env: out };
-        if self.calls.len() == 1 && self.cuts.contains(&to) {
+        let times = run.passed.get(&to).copied().unwrap_or(0) + 1;
+        if self.calls.len() == 1 && self.cuts.contains(&to) && times >= self.limits.get(&to).copied().unwrap_or(1).into() {
             run.arrivals.entry(to).or_default().push(fr);
         } else {
             run.pending[to].push(fr);
@@ -493,7 +548,7 @@ impl<'m> Exec<'m> {
                 });
                 Ok(Next::Stop)
             }
-            Op::Load { ty, ptr, align, noundef, nonnull, range, .. } => {
+            Op::Load { access, ty, ptr, align, noundef, nonnull, range } => {
                 let p = self.pointer(ptr, fr)?;
                 let n = self.m.store_size(ty)?;
                 let align = align.map_or_else(|| self.m.align_of(ty), Ok)?;
@@ -507,42 +562,67 @@ impl<'m> Exec<'m> {
                         }
                     }
                 }
-                let v = self.decode(ty, &cells, *noundef)?;
+                let v = match self.watched_load(access, &p, ty, &mut fr.st)? {
+                    Some(v) => v,
+                    None => self.decode(ty, &cells, *noundef)?,
+                };
                 let attrs = Attrs { noundef: *noundef, nonnull: *nonnull, range: range.clone(), ..Attrs::default() };
                 let v = self.promise(&v, &attrs, &mut fr.st)?;
                 set(fr, v)
             }
-            Op::Store { ty, value, ptr, align, .. } => {
+            Op::Store { access, ty, value, ptr, align } => {
                 let p = self.pointer(ptr, fr)?;
                 let v = self.value(ty, value, &fr.env, &mut fr.st)?;
                 let align = align.map_or_else(|| self.m.align_of(ty), Ok)?;
                 let cells = self.encode(ty, &v)?;
-                self.write_cells(&mut fr.st, &p, &cells, align, &tt())?;
+                if !self.watched_store(access, &p, ty, &v, align, &mut fr.st)? {
+                    self.write_cells(&mut fr.st, &p, &cells, align, &tt())?;
+                }
+                Ok(Next::Continue)
+            }
+            Op::Fence(order) => {
+                if self.setup.alone {
+                    self.notes.insert(ALONE.into());
+                } else {
+                    self.synchronise(&format!("fence {order}"), None, &[], &mut fr.st)?;
+                }
                 Ok(Next::Continue)
             }
             Op::Alloca { ty, count, align } => {
                 let count = match count {
-                    None => 1,
+                    None => u64c(1),
                     Some((t, v)) => match self.value(t, v, &fr.env, &mut fr.st)? {
-                        Val::Int(b, _) => b.bv().as_u64().ok_or("stack allocation of variable size")?,
+                        Val::Int(b, p) => {
+                            fr.st.path.push(&not(&p));
+                            trunc(&zext(&b.bv(), 64), 64)
+                        }
                         _ => return Err("stack allocation size".into()),
                     },
                 };
-                let size = self.m.size_of(ty)?.saturating_mul(count);
-                let align = align.map_or_else(|| self.m.align_of(ty), Ok)?;
-                if size > MAX_BYTES {
-                    return Err(format!("object of {size} bytes"));
+                let one = self.m.size_of(ty)?;
+                let size = bv2(&count, &u64c(one), |a, b| a.bvmul(b));
+                if !is_num(&size) {
+                    // Any larger and the stack overflows, which has no meaning.
+                    fr.st.path.push(&ule(&count, &u64c((1 << 40) / one.max(1))));
                 }
-                let id = self.new_object(Kind::Stack, u64c(size), align, None);
-                fr.st.objects.insert(id, Content { data: Data::blank(Some(size), false), live: tt() });
+                let align = align.map_or_else(|| self.m.align_of(ty), Ok)?;
+                let small = size.as_u64().filter(|n| *n <= MAX_BYTES);
+                let id = self.new_object(Kind::Stack, size, align, None);
+                fr.st.objects.insert(id, Content { data: Data::blank(small, false), live: tt() });
                 set(fr, Val::ptr(Ptr::new(Base::Object(id), u64c(0))))
             }
-            Op::AtomicRmw { op, ptr, ty, value } => {
+            Op::AtomicRmw { op, ptr, ty, value, order } => {
                 let p = self.pointer(ptr, fr)?;
                 let (n, align) = (self.m.store_size(ty)?, self.m.align_of(ty)?);
                 let cells = self.read_cells(&mut fr.st, &p, n, align, &tt())?;
                 let old = self.decode(ty, &cells, true)?;
                 let v = self.value(ty, value, &fr.env, &mut fr.st)?;
+                if self.others_watch(&p) {
+                    self.check(&mut fr.st, &p, n, align, true, &tt())?;
+                    self.synchronise(&format!("atomic {op:?} {order} {n}"), Some(&p), &[&v], &mut fr.st)?;
+                    let old = self.answer_of("atomic value", ty, &fr.st)?;
+                    return set(fr, old);
+                }
                 let new = match (op, &old, &v) {
                     (Rmw::Xchg, ..) => v,
                     (_, Val::Int(x, p), Val::Int(y, q)) => {
@@ -566,27 +646,74 @@ impl<'m> Exec<'m> {
                 };
                 let cells = self.encode(ty, &new)?;
                 self.write_cells(&mut fr.st, &p, &cells, align, &tt())?;
-                self.notes.insert("no other thread interferes".into());
+                self.assume_alone(&p);
                 set(fr, old)
             }
-            Op::CmpXchg { ptr, ty, expected, new } => {
+            Op::CmpXchg { ptr, ty, expected, new, weak, order } => {
                 let p = self.pointer(ptr, fr)?;
                 let (n, align) = (self.m.store_size(ty)?, self.m.align_of(ty)?);
                 let cells = self.read_cells(&mut fr.st, &p, n, align, &tt())?;
                 let old = self.decode(ty, &cells, true)?;
                 let expected = self.value(ty, expected, &fr.env, &mut fr.st)?;
                 let new = self.value(ty, new, &fr.env, &mut fr.st)?;
+                let watched = self.others_watch(&p);
+                if watched {
+                    self.check(&mut fr.st, &p, n, align, true, &tt())?;
+                    let what = format!("atomic {}compare-exchange {order} {n}", if *weak { "weak " } else { "" });
+                    self.synchronise(&what, Some(&p), &[&expected, &new], &mut fr.st)?;
+                }
+                let old = if watched { self.answer_of("atomic value", ty, &fr.st)? } else { old };
                 let hit = match (&old, &expected) {
                     (Val::Int(x, _), Val::Int(y, _)) => x.eq(y),
                     (Val::Ptr(x), Val::Ptr(y)) => eq_ptr(x, y),
                     _ => return Err("atomic operation on this type".into()),
                 };
+                if watched {
+                    // The weak form may fail for no reason.
+                    let hit = if *weak { and(&hit, &uf_bool("succeeds", &[&fr.st.history])) } else { hit };
+                    return set(fr, Val::Agg(vec![old, Val::bool(hit)]));
+                }
                 let cells = self.encode(ty, &Val::ite(&hit, &new, &old)?)?;
                 self.write_cells(&mut fr.st, &p, &cells, align, &tt())?;
-                self.notes.insert("no other thread interferes".into());
+                self.assume_alone(&p);
                 set(fr, Val::Agg(vec![old, Val::bool(hit)]))
             }
-            Op::Call(call) => match self.call(call, fr)? {
+            Op::Invoke(call, normal, unwind) => {
+                let first = self.thrown.len();
+                let r = self.call(call, fr, true);
+                let caught = self.thrown.split_off(first.min(self.thrown.len()));
+                let r = r?;
+                if !caught.is_empty() && r.is_some() {
+                    self.mark_exits(run, &[normal, unwind]);
+                }
+                for st in caught {
+                    self.jump(run, b, unwind, st, &fr.env)?;
+                }
+                if let Some(v) = r {
+                    if let Some(v) = v {
+                        let v = self.promise(&v, &call.ret_attrs, &mut fr.st)?;
+                        set(fr, v)?;
+                    }
+                    self.jump(run, b, normal, fr.st.clone(), &fr.env)?;
+                }
+                Ok(Next::Stop)
+            }
+            Op::LandingPad(ty) => {
+                let from = fr.st.caught.clone();
+                let mut k = 0;
+                let v = self.fill(ty, &mut |_, t| {
+                    k += 1;
+                    let w = if let Type::Int(w) = t { *w } else { 64 };
+                    let v = uf_bv(&format!("exception {k}"), &[&from], w);
+                    Ok(if *t == Type::Ptr { Val::ptr(Ptr::new(Base::Caller(None), v)) } else { Val::int(v) })
+                })?;
+                set(fr, v)
+            }
+            Op::Resume => {
+                self.thrown.push(fr.st.clone());
+                Ok(Next::Stop)
+            }
+            Op::Call(call) => match self.call(call, fr, false)? {
                 Some(Some(v)) => {
                     let v = self.promise(&v, &call.ret_attrs, &mut fr.st)?;
                     set(fr, v)
@@ -629,8 +756,98 @@ impl<'m> Exec<'m> {
     }
 
     /// `None`: control does not come back. `Some(None)`: returned nothing.
-    fn call(&mut self, call: &'m Call, fr: &mut Frame) -> Res<Option<Option<Val>>> {
-        let Value::Global(name) = &call.callee else { return Err("call through a function pointer".into()) };
+    fn call(&mut self, call: &'m Call, fr: &mut Frame, catching: bool) -> Res<Option<Option<Val>>> {
+        if let Value::Global(name) = &call.callee {
+            return self.call_named(name, call, fr, catching);
+        }
+        let Val::Ptr(p) = self.value(&Type::Ptr, &call.callee, &fr.env, &mut fr.st)? else { return Err("call of a non-pointer".into()) };
+        fr.st.path.push(&not(&p.poison));
+        let mut joined: Option<(State, Option<Val>)> = None;
+        for t in &p.targets {
+            let mut one = Frame { st: fr.st.clone(), env: fr.env.clone() };
+            one.st.path.push(&t.cond);
+            let done = match t.base {
+                Base::Object(id) => {
+                    // Calling something that is not a function is undefined.
+                    let Kind::Function(name) = self.objects[id as usize].kind.clone() else { continue };
+                    one.st.path.push(&eq(&t.off, &u64c(0)));
+                    let name: &'m str = &self.m.function(&name).ok_or("unknown function")?.name;
+                    self.call_named(name, call, &mut one, catching)
+                }
+                Base::Caller(_) => {
+                    one.st.path.push(&not(&eq(&t.off, &u64c(0))));
+                    self.call_pointer(&t.off, call, &mut one, catching)
+                }
+            };
+            let done = match done {
+                Ok(v) => v,
+                Err(why) => {
+                    self.gave_up.push((one.st.path.cond(), why));
+                    continue;
+                }
+            };
+            let Some(v) = done else { continue };
+            joined = Some(match joined {
+                None => (one.st, v),
+                Some((st, old)) => {
+                    let (st, c) = State::join(&st, &one.st, &self.objects);
+                    let v = match (&old, &v) {
+                        (Some(x), Some(y)) => Some(Val::ite(&c, y, x)?),
+                        _ => None,
+                    };
+                    (st, v)
+                }
+            });
+        }
+        Ok(joined.map(|(st, v)| {
+            fr.st = st;
+            v
+        }))
+    }
+
+    /// Calls a function the caller chose, of which only the address is known.
+    fn call_pointer(&mut self, at: &BV, call: &'m Call, fr: &mut Frame, catching: bool) -> Res<Option<Option<Val>>> {
+        let args = self.arguments(call, None, fr)?;
+        let r = self.unknown_call("the function pointed to", Some(at.clone()), call, None, &args, &mut fr.st)?;
+        if self.throws(call, None, catching) {
+            self.may_throw(&mut fr.st);
+        }
+        Ok(Some(r))
+    }
+
+    fn throws(&self, call: &Call, callee: Option<&Function>, catching: bool) -> bool {
+        let quiet = call.nounwind || callee.is_some_and(|f| f.attrs.nounwind) || !catching && self.calls.last().and_then(|n| self.m.function(n)).is_some_and(|f| f.attrs.nounwind);
+        self.setup.exceptions && !quiet
+    }
+
+    /// A private copy of something passed by value in memory.
+    fn copy_of(&mut self, ty: &Type, align: Option<u64>, at: &Ptr, st: &mut State) -> Res<Val> {
+        let n = self.m.size_of(ty)?;
+        let align = align.map_or_else(|| self.m.align_of(ty), Ok)?;
+        let cells = self.read_cells(st, at, n, align, &tt())?;
+        let id = self.new_object(Kind::Stack, u64c(n), align, None);
+        st.objects.insert(id, Content { data: Data::Cells(Rc::new(cells)), live: tt() });
+        Ok(Val::ptr(Ptr::new(Base::Object(id), u64c(0))))
+    }
+
+    fn arguments(&mut self, call: &'m Call, callee: Option<&Function>, fr: &mut Frame) -> Res<Vec<Val>> {
+        let mut args = vec![];
+        for (i, (ty, attrs, v)) in call.args.iter().enumerate() {
+            let v = self.value(ty, v, &fr.env, &mut fr.st)?;
+            let v = self.promise(&v, attrs, &mut fr.st)?;
+            let v = match (&attrs.byval, &v) {
+                (Some(t), Val::Ptr(p)) => self.copy_of(t, attrs.align, p, &mut fr.st)?,
+                _ => v,
+            };
+            args.push(match callee.and_then(|f| f.params.get(i)) {
+                Some(p) => self.promise(&v, &p.attrs, &mut fr.st)?,
+                None => v,
+            });
+        }
+        Ok(args)
+    }
+
+    fn call_named(&mut self, name: &'m str, call: &'m Call, fr: &mut Frame, catching: bool) -> Res<Option<Option<Val>>> {
         if self.m.ignored_calls.iter().any(|n| name.contains(n.as_str())) {
             return Ok(Some(None));
         }
@@ -638,19 +855,18 @@ impl<'m> Exec<'m> {
             return Ok(Some(r));
         }
         let callee = self.m.function(name);
-        let mut args = vec![];
-        for (i, (ty, attrs, v)) in call.args.iter().enumerate() {
-            if attrs.passing.as_deref() == Some("byval") {
-                return Err("argument passed by value in memory".into());
-            }
-            let v = self.value(ty, v, &fr.env, &mut fr.st)?;
-            let v = self.promise(&v, attrs, &mut fr.st)?;
-            args.push(match callee.and_then(|f| f.params.get(i)) {
-                Some(p) => self.promise(&v, &p.attrs, &mut fr.st)?,
-                None => v,
-            });
+        let args = self.arguments(call, callee, fr)?;
+        if let Some(to) = print::rust_stream(name) {
+            self.rust_print(to, &args, &mut fr.st)?;
+            return Ok(Some(None));
         }
-        if let Some(f) = callee.filter(|f| !f.blocks.is_empty()) {
+        if callee.is_some_and(|f| f.attrs.allockind.is_some())
+            && let Some(v) = self.allocator(name, call, callee, &args, &mut fr.st)? {
+                return Ok(Some(v));
+            }
+        let noreturn = call.noreturn || callee.is_some_and(|f| f.attrs.noreturn);
+        let ends = noreturn && self.m.aborting_calls.iter().any(|n| name.contains(n.as_str()));
+        if let Some(f) = callee.filter(|f| !f.blocks.is_empty() && !ends) {
             if args.len() != f.params.len() {
                 return Err(format!("call to {name} with unexpected arguments"));
             }
@@ -693,12 +909,27 @@ impl<'m> Exec<'m> {
         }
         // Panics, `abort` and traps all look the same from outside: the call ends
         // the program abnormally.
-        if call.noreturn || callee.is_some_and(|f| f.attrs.noreturn) || name == "llvm.trap" || name == "llvm.ubsantrap" {
-            self.aborts.add(&fr.st, &tt());
+        if noreturn || name == "llvm.trap" || name == "llvm.ubsantrap" {
+            if self.throws(call, callee, catching) && !name.starts_with("llvm.") {
+                let mut st = fr.st.clone();
+                st.caught = self.nondet(64);
+                self.thrown.push(st);
+            } else {
+                self.aborts.add(&fr.st, &tt());
+            }
             return Ok(None);
         }
-        let pure = callee.is_some_and(|f| f.attrs.pure);
-        self.external(name, pure, call, &args, &mut fr.st).map(Some)
+        if name.starts_with("llvm.") {
+            return Err(format!("intrinsic {name}"));
+        }
+        if !self.setup.externals.contains(name) {
+            return Err(format!("call to external function {name}"));
+        }
+        let r = self.unknown_call(name, None, call, callee, &args, &mut fr.st)?;
+        if self.throws(call, callee, catching) {
+            self.may_throw(&mut fr.st);
+        }
+        Ok(Some(r))
     }
 
     /// Stands in for a function proven equal on both sides: the same unknown
@@ -759,12 +990,67 @@ impl<'m> Exec<'m> {
         Ok(ret)
     }
 
-    fn global(&mut self, name: &str) -> Res<Val> {
-        if let Some(&id) = self.globals.get(name) {
-            return Ok(Val::ptr(Ptr::new(Base::Object(id), u64c(0))));
+    /// Whether atomic operations here are events that other threads respond to.
+    fn others_watch(&self, p: &Ptr) -> bool {
+        !self.setup.alone && self.contested(p)
+    }
+
+    fn assume_alone(&mut self, p: &Ptr) {
+        if self.contested(p) {
+            self.notes.insert(ALONE.into());
         }
-        if self.m.function(name).is_some() {
-            return Err("function pointer".into());
+    }
+
+    /// The result of a load that is volatile or atomic, if that makes a difference.
+    fn watched_load(&mut self, how: &How, p: &Ptr, ty: &Type, st: &mut State) -> Res<Option<Val>> {
+        if how.volatile {
+            return self.volatile(p, ty, None, st);
+        }
+        let Some(order) = &how.order else { return Ok(None) };
+        if !self.others_watch(p) {
+            self.assume_alone(p);
+            return Ok(None);
+        }
+        let n = self.m.store_size(ty)?;
+        self.synchronise(&format!("atomic load {order} {n}"), Some(p), &[], st)?;
+        self.answer_of("atomic value", ty, st).map(Some)
+    }
+
+    /// Whether a store was dealt with as a volatile or atomic one.
+    fn watched_store(&mut self, how: &How, p: &Ptr, ty: &Type, v: &Val, align: u64, st: &mut State) -> Res<bool> {
+        if how.volatile {
+            self.volatile(p, ty, Some(v), st)?;
+            return Ok(false);
+        }
+        let Some(order) = &how.order else { return Ok(false) };
+        if !self.others_watch(p) {
+            self.assume_alone(p);
+            return Ok(false);
+        }
+        let n = self.m.store_size(ty)?;
+        self.check(st, p, n, align, true, &tt())?;
+        self.synchronise(&format!("atomic store {order} {n}"), Some(p), &[v], st)?;
+        Ok(true)
+    }
+
+    fn global(&mut self, name: &str) -> Res<Val> {
+        let id = self.global_object(name)?;
+        Ok(Val::ptr(Ptr::new(Base::Object(id), u64c(0))))
+    }
+
+    pub fn global_object(&mut self, name: &str) -> Res<u32> {
+        if let Some(&id) = self.globals.get(name) {
+            return Ok(id);
+        }
+        if let Some(f) = self.m.function(name) {
+            let own = f.name.clone();
+            if let Some(&id) = self.globals.get(&own) {
+                return Ok(id);
+            }
+            let code = Content { data: Data::blank(Some(0), false), live: tt() };
+            let id = self.new_object(Kind::Function(own.clone()), u64c(0), 1, Some(code));
+            self.globals.insert(own, id);
+            return Ok(id);
         }
         let g = self.m.globals.get(name).ok_or_else(|| format!("unknown global {name}"))?;
         let align = g.align.map_or_else(|| self.m.align_of(&g.ty), Ok)?;
@@ -781,8 +1067,9 @@ impl<'m> Exec<'m> {
             let id = self.new_object(Kind::Global(plain), u64c(size), align, Some(initial));
             self.globals.insert(name.into(), id);
             self.effects = true;
+            self.outside = true;
             self.notes.insert("pointers from the caller do not point into global variables".into());
-            return Ok(Val::ptr(Ptr::new(Base::Object(id), u64c(0))));
+            return Ok(id);
         }
         let init = g.init.as_ref().ok_or_else(|| format!("external constant {name}"))?;
         // Register first, so constants may refer to each other.
@@ -793,17 +1080,17 @@ impl<'m> Exec<'m> {
         let mut cells = self.encode(&g.ty, &v)?;
         cells.resize(size as usize, Cell::undef());
         self.objects[id as usize].initial = Some(Content { data: Data::Cells(Rc::new(cells)), live: tt() });
-        Ok(Val::ptr(Ptr::new(Base::Object(id), u64c(0))))
+        Ok(id)
     }
 
     /// Builds a value of any type from a rule for integers and one for pointers.
-    fn fill(&mut self, ty: &Type, leaf: &mut dyn FnMut(&mut Self, &Type) -> Res<Val>) -> Res<Val> {
+    pub fn fill(&mut self, ty: &Type, leaf: &mut dyn FnMut(&mut Self, &Type) -> Res<Val>) -> Res<Val> {
         match self.m.resolve(ty).clone() {
             t @ (Type::Int(_) | Type::Float(_) | Type::Ptr) => leaf(self, &t),
             Type::Struct { fields, .. } => {
                 fields.iter().map(|t| self.fill(t, leaf)).collect::<Res<Vec<_>>>().map(Val::Agg)
             }
-            Type::Array(t, n) if n <= 1 << 14 => {
+            Type::Array(t, n) | Type::Vector(t, n) if n <= 1 << 14 => {
                 (0..n).map(|_| self.fill(&t, leaf)).collect::<Res<Vec<_>>>().map(Val::Agg)
             }
             t => Err(format!("value of type {t}")),
@@ -849,6 +1136,11 @@ impl<'m> Exec<'m> {
             Value::Agg(vs) => {
                 vs.iter().map(|(t, v)| self.value(t, v, env, st)).collect::<Res<Vec<_>>>().map(Val::Agg)
             }
+            Value::Splat(v) => {
+                let Type::Vector(_, n) = self.m.resolve(ty) else { return Err("splat of a scalar".into()) };
+                let one = self.value(&v.0, &v.1, env, st)?;
+                Ok(Val::Agg(vec![one; *n as usize]))
+            }
             Value::Global(g) => self.global(g),
             Value::Expr(op) => self.pure(op, env, st),
             Value::Unsupported(why) => Err(why.clone()),
@@ -860,85 +1152,81 @@ impl<'m> Exec<'m> {
             Op::Bin(op, fl, ty, a, b) => {
                 let a = self.value(ty, a, env, st)?;
                 let b = self.value(ty, b, env, st)?;
-                let (Val::Int(x, p), Val::Int(y, q)) = (&a, &b) else {
-                    return Err(format!("arithmetic on type {ty}"));
-                };
-                Ok(self.binary(*op, fl, x, y, q, st).add_poison(&or(p, q)))
+                zip(&a, &b, &mut |a, b| {
+                    let (Val::Int(x, p), Val::Int(y, q)) = (a, b) else { return Err(format!("arithmetic on type {ty}")) };
+                    Ok(self.binary(*op, fl, x, y, q, st).add_poison(&or(p, q)))
+                })
             }
             Op::FBin(op, fast, ty, a, b) => {
                 let a = self.value(ty, a, env, st)?;
                 let b = self.value(ty, b, env, st)?;
-                let (Val::Int(x, p), Val::Int(y, q)) = (&a, &b) else {
-                    return Err(format!("arithmetic on type {ty}"));
-                };
-                let (x, y) = (x.bv(), y.bv());
-                let r = self.float_binary(*op, &x, &y);
-                let bad = self.fast_poison(fast, &[&x, &y, &r])?;
-                Ok(Val::int(r).add_poison(&or(&bad, &or(p, q))))
+                zip(&a, &b, &mut |a, b| {
+                    let (Val::Int(x, p), Val::Int(y, q)) = (a, b) else { return Err(format!("arithmetic on type {ty}")) };
+                    let (x, y) = (x.bv(), y.bv());
+                    let r = self.float_binary(*op, &x, &y);
+                    let bad = self.fast_poison(fast, &[&x, &y, &r])?;
+                    Ok(Val::int(r).add_poison(&or(&bad, &or(p, q))))
+                })
             }
             Op::FNeg(fast, ty, v) => {
                 let v = self.value(ty, v, env, st)?;
-                let Val::Int(x, p) = &v else { return Err(format!("arithmetic on type {ty}")) };
-                let bad = self.fast_poison(&Fast { loose: false, ..*fast }, &[&x.bv()])?;
-                Ok(Val::int(float::neg(&x.bv())).add_poison(&or(&bad, p)))
+                map(&v, &mut |v| {
+                    let Val::Int(x, p) = v else { return Err(format!("arithmetic on type {ty}")) };
+                    let bad = self.fast_poison(&Fast { loose: false, ..*fast }, &[&x.bv()])?;
+                    Ok(Val::int(float::neg(&x.bv())).add_poison(&or(&bad, p)))
+                })
             }
             Op::Fcmp(pred, fast, ty, a, b) => {
                 let a = self.value(ty, a, env, st)?;
                 let b = self.value(ty, b, env, st)?;
-                let (Val::Int(x, p), Val::Int(y, q)) = (&a, &b) else {
-                    return Err(format!("comparison of type {ty}"));
-                };
-                let (x, y) = (x.bv(), y.bv());
-                let bad = self.fast_poison(&Fast { loose: false, ..*fast }, &[&x, &y])?;
-                Ok(Val::bool(float::compare(*pred, &x, &y)).add_poison(&or(&bad, &or(p, q))))
+                zip(&a, &b, &mut |a, b| {
+                    let (Val::Int(x, p), Val::Int(y, q)) = (a, b) else { return Err(format!("comparison of type {ty}")) };
+                    let (x, y) = (x.bv(), y.bv());
+                    let bad = self.fast_poison(&Fast { loose: false, ..*fast }, &[&x, &y])?;
+                    Ok(Val::bool(float::compare(*pred, &x, &y)).add_poison(&or(&bad, &or(p, q))))
+                })
             }
             Op::Icmp(pred, fl, ty, a, b) => {
                 let a = self.value(ty, a, env, st)?;
                 let b = self.value(ty, b, env, st)?;
-                let r = match (&a, &b) {
-                    (Val::Int(x, _), Val::Int(y, _)) => {
-                        let mut r = Val::bool(compare(*pred, x, y));
-                        if fl.samesign {
-                            let top = |b: &Bits| {
-                                let v = b.bv();
-                                let w = v.get_size();
-                                bv1(&v, |v| v.extract(w - 1, w - 1))
-                            };
-                            r = r.add_poison(&not(&eq(&top(x), &top(y))));
-                        }
-                        r
-                    }
-                    (Val::Ptr(x), Val::Ptr(y)) => Val::bool(match pred {
-                        Pred::Eq => eq_ptr(x, y),
-                        Pred::Ne => not(&eq_ptr(x, y)),
-                        _ => {
-                            let one = |p: &Ptr| p.targets.iter().all(|t| matches!(t.base, Base::Caller(_)));
-                            let same = x.targets.len() == 1 && y.targets.len() == 1 && x.targets[0].base == y.targets[0].base;
-                            if !same && !(one(x) && one(y)) {
-                                return Err("ordering pointers into different objects".into());
-                            }
-                            let (x, y) = if same {
-                                (x.targets[0].off.clone(), y.targets[0].off.clone())
-                            } else {
-                                (self.ptr_to_int(x), self.ptr_to_int(y))
-                            };
-                            compare(*pred, &Bits::V(x), &Bits::V(y))
-                        }
-                    }),
-                    _ => return Err(format!("comparison of type {ty}")),
-                };
-                Ok(r.add_poison(&or(&a.poison(), &b.poison())))
+                zip(&a, &b, &mut |a, b| self.compare_values(*pred, fl, a, b))
+            }
+            Op::Cast(Cast::BitCast, _, ty, v, to) => {
+                let v = self.value(ty, v, env, st)?;
+                let to = self.m.resolve(to).clone();
+                match (&v, &to) {
+                    (Val::Agg(_), _) | (_, Type::Vector(..)) => self.reinterpret(&v, &to),
+                    _ => self.cast(Cast::BitCast, &Flags::default(), &v, &to),
+                }
             }
             Op::Cast(c, fl, ty, v, to) => {
                 let v = self.value(ty, v, env, st)?;
-                self.cast(*c, fl, &v, to)
+                let to = lane(self.m.resolve(to)).clone();
+                map(&v, &mut |v| self.cast(*c, fl, v, &to))
             }
             Op::Select((ct, c), (ty, a), (_, b)) => {
                 let c = self.value(ct, c, env, st)?;
-                let Val::Int(c, p) = &c else { return Err("vector select".into()) };
                 let a = self.value(ty, a, env, st)?;
                 let b = self.value(ty, b, env, st)?;
-                Ok(Val::ite(&c.bool(), &a, &b)?.add_poison(p))
+                self.select(&c, &a, &b)
+            }
+            Op::ExtractElement((ty, v), (it, i)) => {
+                let v = self.value(ty, v, env, st)?;
+                let i = self.value(it, i, env, st)?;
+                self.extract_element(&v, &i)
+            }
+            Op::InsertElement((ty, v), (et, e), (it, i)) => {
+                let v = self.value(ty, v, env, st)?;
+                let e = self.value(et, e, env, st)?;
+                let i = self.value(it, i, env, st)?;
+                self.insert_element(&v, &e, &i)
+            }
+            Op::Shuffle((ty, a), (_, b), (mt, mask)) => {
+                let a = self.value(ty, a, env, st)?;
+                let b = self.value(ty, b, env, st)?;
+                let Val::Agg(mask) = self.value(mt, mask, env, st)? else { return Err("shuffle mask".into()) };
+                let lanes: Vec<Option<usize>> = mask.iter().map(|m| if let Val::Int(b, p) = m { b.bv().as_u64().filter(|_| is_false(p)).map(|i| i as usize) } else { None }).collect();
+                self.shuffle(&a, &b, &lanes)
             }
             Op::Freeze((ty, v)) => {
                 let v = self.value(ty, v, env, st)?;
@@ -968,6 +1256,38 @@ impl<'m> Exec<'m> {
         }
     }
 
+    fn compare_values(&mut self, pred: Pred, fl: &Flags, a: &Val, b: &Val) -> Res<Val> {
+        let r = match (a, b) {
+            (Val::Int(x, _), Val::Int(y, _)) => {
+                let mut r = Val::bool(compare(pred, x, y));
+                if fl.samesign {
+                    let top = |b: &Bits| {
+                        let v = b.bv();
+                        let w = v.get_size();
+                        bv1(&v, |v| v.extract(w - 1, w - 1))
+                    };
+                    r = r.add_poison(&not(&eq(&top(x), &top(y))));
+                }
+                r
+            }
+            (Val::Ptr(x), Val::Ptr(y)) => Val::bool(match pred {
+                Pred::Eq => eq_ptr(x, y),
+                Pred::Ne => not(&eq_ptr(x, y)),
+                _ => {
+                    let same = x.targets.len() == 1 && y.targets.len() == 1 && x.targets[0].base == y.targets[0].base;
+                    let (x, y) = if same {
+                        (x.targets[0].off.clone(), y.targets[0].off.clone())
+                    } else {
+                        (self.ptr_to_int(x), self.ptr_to_int(y))
+                    };
+                    compare(pred, &Bits::V(x), &Bits::V(y))
+                }
+            }),
+            _ => return Err("comparison of these types".into()),
+        };
+        Ok(r.add_poison(&or(&a.poison(), &b.poison())))
+    }
+
     fn freeze(&mut self, v: &Val) -> Res<Val> {
         Ok(match v {
             Val::Int(b, p) if !is_false(p) => {
@@ -991,15 +1311,13 @@ impl<'m> Exec<'m> {
             (Cast::BitCast, Val::Ptr(_), Type::Ptr) => Ok(v.clone()),
             (Cast::BitCast, Val::Int(b, _), Type::Int(w) | Type::Float(w)) if b.width() == *w => Ok(v.clone()),
             (Cast::PtrToInt, Val::Ptr(p), Type::Int(w)) => {
+                self.reveal(p);
                 let a = self.ptr_to_int(p);
                 Ok(Val::int(zext(&trunc(&a, *w), *w)).add_poison(&p.poison))
             }
             (Cast::IntToPtr, Val::Int(b, p), Type::Ptr) => {
                 let a = trunc(&zext(&b.bv(), 64), 64);
-                if self.exposed && !is_num(&a) {
-                    return Err("integer turned back into a pointer".into());
-                }
-                Ok(Val::ptr(Ptr::new(Base::Caller(None), a)).add_poison(p))
+                Ok(Val::ptr(self.int_to_ptr(&a)?).add_poison(p))
             }
             (Cast::FpTrunc | Cast::FpExt, Val::Int(b, p), Type::Float(w)) => Ok(Val::int(self.float_resize(&b.bv(), *w)).add_poison(p)),
             (Cast::SiToFp | Cast::UiToFp, Val::Int(b, p), Type::Float(w)) => {
@@ -1123,7 +1441,7 @@ pub fn global_contents(name: &str, size: u64) -> Content {
 }
 
 /// Quick check whether a path can be taken at all; `true` when unsure.
-fn feasible(path: &Bool) -> bool {
+pub fn feasible(path: &Bool) -> bool {
     let s = Solver::new();
     let mut p = Params::new();
     p.set_u32("timeout", 250);

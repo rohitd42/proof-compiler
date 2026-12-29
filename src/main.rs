@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
-use proof_compiler::equiv::{self, Options, Report, Side, Verdict};
+use proof_compiler::equiv::{self, Options, Report, Verdict};
 use proof_compiler::languages::{Languages, Program};
 use proof_compiler::{replay, suite};
 use std::path::PathBuf;
@@ -46,6 +46,9 @@ struct CheckArgs {
     /// Skip inputs for which either side is undefined.
     #[arg(long)]
     ignore_undefined: bool,
+    /// Assume no other thread touches the memory the functions use
+    #[arg(long)]
+    single_thread: bool,
     /// Optimisation level passed to the compilers.
     #[arg(long, default_value = "1", value_parser = ["0", "1", "2", "3"])]
     opt_level: String,
@@ -123,14 +126,10 @@ fn check(args: &CheckArgs) -> Result<u8> {
         unwind: args.unwind,
         timeout: Duration::from_secs(args.timeout),
         ignore_undefined: args.ignore_undefined,
+        single_thread: args.single_thread,
         runner: equiv::runner_from_env(),
     };
-    let (lib_a, lib_b) = (|| a.library(), || b.library());
-    let side = |i: usize| -> Side {
-        let (p, library): (&Program, equiv::Library) = if i == 0 { (&a, &lib_a) } else { (&b, &lib_b) };
-        Side { label: &labels[i], module: &p.module, function: "", library: Some(library) }
-    };
-    let reports = suite::check_all(side(0), side(1), &pairs, &opts);
+    let reports = suite::check_programs(&a, &b, [&labels[0], &labels[1]], &pairs, &opts);
 
     let mut worst = 0;
     for ((x, y), r) in pairs.iter().zip(&reports) {

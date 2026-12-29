@@ -1,11 +1,12 @@
 //! Path conditions and byte-level symbolic memory.
 
-use crate::exec::{Exec, Res};
+use crate::exec::{Exec, Res, feasible};
 use crate::ir::Type;
+use crate::shared::separate;
 use crate::sym::*;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use z3::ast::{Array, BV, Bool};
+use z3::ast::{Array, Ast, BV, Bool};
 use z3::{FuncDecl, Sort};
 
 /// Addresses a caller may legitimately pass. Staying inside a range that user
@@ -14,6 +15,9 @@ pub const MIN_ADDR: u64 = 0x10000;
 pub const MAX_ADDR: u64 = 1 << 46;
 /// Largest object or copy that is tracked byte by byte.
 pub const MAX_BYTES: u64 = 1 << 14;
+/// Objects outside code may point to before integers stop being turned into
+/// pointers.
+const MAX_KNOWN: usize = 8;
 /// Heap objects up to this size are tracked byte by byte.
 pub const MAX_CELLS: u64 = 1 << 12;
 
@@ -60,8 +64,9 @@ pub enum Cell {
     Byte { v: BV, poison: Bool, undef: Bool },
     /// Byte `k` of an `n`-byte integer or pointer.
     Part(Rc<Val>, u8, u8),
-    /// Paths disagree in a way that cannot be expressed; reading it gives up.
-    Mixed,
+    /// One thing if the condition holds and another if not, such as a pointer on
+    /// one path and a number on the other.
+    Either(Bool, Rc<Cell>, Rc<Cell>),
 }
 
 impl Cell {
@@ -91,6 +96,7 @@ impl Cell {
         if is_false(c) {
             return b.clone();
         }
+        let either = || Cell::Either(c.clone(), Rc::new(a.clone()), Rc::new(b.clone()));
         if let (Cell::Part(x, i, n), Cell::Part(y, j, m)) = (a, b) {
             let same_width = match (&**x, &**y) {
                 (Val::Int(p, _), Val::Int(q, _)) => p.width() == q.width(),
@@ -100,7 +106,7 @@ impl Cell {
             if i == j && n == m && same_width {
                 return match Val::ite(c, x, y) {
                     Ok(v) => Cell::Part(Rc::new(v), *i, *n),
-                    Err(_) => Cell::Mixed,
+                    Err(_) => either(),
                 };
             }
         }
@@ -123,7 +129,7 @@ impl Cell {
                 poison: ite_bool(c, &poison, &p2),
                 undef: ite_bool(c, &undef, &u2),
             },
-            _ => Cell::Mixed,
+            _ => either(),
         }
     }
 }
@@ -175,6 +181,8 @@ pub struct State {
     pub freed: Option<Array>,
     /// Everything done to the outside world so far.
     pub history: BV,
+    /// Identifies the exception being handled.
+    pub caught: BV,
     pub objects: BTreeMap<u32, Content>,
 }
 
@@ -198,6 +206,7 @@ impl State {
             caller_poison: None,
             freed: None,
             history: BV::new_const("history", 64),
+            caught: u64c(0),
             objects: BTreeMap::new(),
         }
     }
@@ -241,6 +250,7 @@ impl State {
             caller_poison: join_flags(&c, &b.caller_poison, &a.caller_poison),
             freed: join_flags(&c, &b.freed, &a.freed),
             history: ite(&c, &b.history, &a.history),
+            caught: ite(&c, &b.caught, &a.caught),
             objects,
         };
         (st, c)
@@ -261,6 +271,8 @@ pub enum Kind {
     Global(String),
     /// The n-th allocation.
     Heap(u32),
+    /// Code: has an address, but nothing can be read or written there.
+    Function(String),
 }
 
 pub struct Object {
@@ -268,6 +280,8 @@ pub struct Object {
     pub size: BV,
     pub align: u64,
     pub addr: Option<BV>,
+    /// The address was turned into a number, so numbers may point here.
+    pub known: bool,
     /// Contents before anything is written, for objects that exist from the start.
     pub initial: Option<Content>,
 }
@@ -318,7 +332,7 @@ impl Exec<'_> {
         });
         let id = again.unwrap_or(self.objects.len() as u32);
         if again.is_none() {
-            self.objects.push(Object { kind, size, align, addr: None, initial });
+            self.objects.push(Object { kind, size, align, addr: None, known: false, initial });
         }
         if local {
             self.made.push(id);
@@ -332,20 +346,81 @@ impl Exec<'_> {
         if let Some(a) = &self.objects[id as usize].addr {
             return a.clone();
         }
-        let a = match &self.objects[id as usize].kind {
-            Kind::Global(n) => BV::new_const(format!("address of global {n}"), 64),
-            Kind::Heap(n) => {
+        let shared = self.shared.iter().position(|s| s.id == id);
+        let name = match &self.objects[id as usize].kind {
+            Kind::Global(n) => Some(format!("global {n}")),
+            Kind::Heap(n) => Some(format!("allocation {n}")),
+            Kind::Function(n) => self.common_name(n).map(|n| format!("function {n}")),
+            Kind::Constant => self.fixed_text(id).map(|t| format!("constant {t}")),
+            Kind::Stack => None,
+        };
+        let a = match (name, shared) {
+            (Some(n), _) => {
+                self.nondet_used |= !n.starts_with("global");
+                BV::new_const(format!("address of {n}"), 64)
+            }
+            (None, Some(k)) => {
                 self.nondet_used = true;
-                BV::new_const(format!("address of allocation {n}"), 64)
+                BV::new_const(format!("address of shared object {k}"), 64)
             }
             _ => self.nondet(64),
         };
+        for o in &self.objects {
+            // Equal constants may well be one.
+            if let Some(b) = o.addr.as_ref().filter(|b| **b != a) {
+                self.axioms.push(separate((&a, &self.objects[id as usize].size), (b, &o.size)));
+            }
+        }
         let o = &mut self.objects[id as usize];
         o.addr = Some(a.clone());
         self.axioms.push(aligned(&a, o.align));
-        self.axioms.push(and(&ule(&u64c(MIN_ADDR), &a), &ule(&a, &u64c(1 << 47))));
-        self.exposed = true;
+        self.axioms.push(and(&ule(&u64c(MIN_ADDR), &a), &ule(&a, &u64c(1 << 62))));
         a
+    }
+
+    /// The bytes of a constant without pointers, which identify it on both sides.
+    fn fixed_text(&self, id: u32) -> Option<String> {
+        let Some(Content { data: Data::Cells(cells), .. }) = &self.objects[id as usize].initial else { return None };
+        let byte = |c: &Cell| match c.clone().split() {
+            Cell::Byte { v, undef, .. } if is_false(&undef) => v.simplify().as_u64().map(|b| format!("{b:02x}")),
+            _ => None,
+        };
+        cells.iter().map(byte).collect()
+    }
+
+    /// Numbers may refer to these objects from now on.
+    pub fn reveal(&mut self, p: &Ptr) {
+        for t in &p.targets {
+            if let Base::Object(id) = t.base {
+                self.objects[id as usize].known = true;
+            }
+        }
+    }
+
+    /// What a number points to: an object whose address got out, or else memory of
+    /// the caller.
+    pub fn int_to_ptr(&mut self, a: &BV) -> Res<Ptr> {
+        let mut out = Ptr::new(Base::Caller(None), a.clone());
+        if is_num(a) {
+            return Ok(out);
+        }
+        let known: Vec<u32> = (0..self.objects.len() as u32).filter(|&i| self.objects[i as usize].known).collect();
+        let addrs: Vec<BV> = known.iter().map(|&i| self.object_addr(i)).collect();
+        for (k, &id) in known.iter().enumerate() {
+            let off = bv2(a, &addrs[k], |a, b| a.bvsub(b)).simplify();
+            if contains(a, &addrs[k]) && !addrs.iter().any(|b| contains(&off, b)) {
+                return Ok(Ptr::new(Base::Object(id), off));
+            }
+        }
+        if known.len() > MAX_KNOWN {
+            return Err("integer turned back into a pointer".into());
+        }
+        for (&id, addr) in known.iter().zip(&addrs) {
+            let off = bv2(a, addr, |a, b| a.bvsub(b));
+            let inside = ule(&off, &self.objects[id as usize].size);
+            out = Ptr::ite(&inside, &Ptr::new(Base::Object(id), off), &out);
+        }
+        Ok(out)
     }
 
     pub fn ptr_to_int(&mut self, p: &Ptr) -> BV {
@@ -368,7 +443,7 @@ impl Exec<'_> {
     }
 
     /// Restricts the path to states where this access is defined, and logs it.
-    fn check(&mut self, st: &mut State, p: &Ptr, n: u64, align: u64, write: bool, guard: &Bool) -> Res<()> {
+    pub fn check(&mut self, st: &mut State, p: &Ptr, n: u64, align: u64, write: bool, guard: &Bool) -> Res<()> {
         let mut ok = not(&p.poison);
         for t in &p.targets {
             let fine = match t.base {
@@ -457,12 +532,35 @@ impl Exec<'_> {
                 Some(o) => cells.iter().zip(&o).map(|(x, y)| Cell::ite(&t.cond, x, y)).collect(),
             });
         }
-        Ok(out.unwrap_or_else(|| vec![Cell::undef(); n as usize]))
+        let mut out = out.unwrap_or_else(|| vec![Cell::undef(); n as usize]);
+        // Often the path taken already says which alternative this is.
+        while let Some(c) = out.iter().find_map(|x| if let Cell::Either(c, ..) = x { Some(c.clone()) } else { None }) {
+            let path = and(&st.path.cond(), guard);
+            let known = if !feasible(&and(&path, &not(&c))) {
+                true
+            } else if !feasible(&and(&path, &c)) {
+                false
+            } else {
+                break;
+            };
+            for x in &mut out {
+                if let Cell::Either(d, a, b) = x
+                    && *d == c {
+                        *x = if known { (**a).clone() } else { (**b).clone() };
+                    }
+            }
+        }
+        Ok(out)
     }
 
     pub fn write_cells(&mut self, st: &mut State, p: &Ptr, cells: &[Cell], align: u64, guard: &Bool) -> Res<()> {
+        self.check(st, p, cells.len() as u64, align, true, guard)?;
+        self.put_cells(st, p, cells, align, guard)
+    }
+
+    /// Writes without asking whether that is allowed.
+    pub fn put_cells(&mut self, st: &mut State, p: &Ptr, cells: &[Cell], align: u64, guard: &Bool) -> Res<()> {
         let n = cells.len() as u64;
-        self.check(st, p, n, align, true, guard)?;
         for t in &p.targets {
             let cond = and(guard, &t.cond);
             match t.base {
@@ -523,19 +621,27 @@ impl Exec<'_> {
                 let Val::Ptr(p) = &*v else { return Err("mixed data in memory".into()) };
                 for t in &p.targets {
                     let Base::Object(id) = t.base else { continue };
-                    match self.objects[id as usize].kind {
+                    match &self.objects[id as usize].kind {
+                        Kind::Stack | Kind::Constant if self.shared.iter().any(|s| s.id == id) => {}
+                        Kind::Constant if self.fixed_text(id).is_some() => {}
                         Kind::Stack | Kind::Constant => return Err("address of local data escaping to the caller".into()),
+                        Kind::Function(n) if self.common_name(n).is_none() => return Err(format!("storing the address of {n}")),
+                        Kind::Function(_) => {}
                         Kind::Heap(_) => {
                             self.escaped.insert(id);
                         }
                         Kind::Global(_) => {}
                     }
                 }
+                self.reveal(p);
                 let a = self.ptr_to_int(p);
                 let lo = u32::from(k) * 8;
                 Ok((bv1(&a, |a| a.extract(lo + 7, lo)), p.poison.clone()))
             }
-            Cell::Mixed => Err("memory holding a pointer on some paths and other data on others".into()),
+            Cell::Either(c, a, b) => {
+                let ((v, p), (w, q)) = (self.plain_byte(&a)?, self.plain_byte(&b)?);
+                Ok((ite(&c, &v, &w), ite_bool(&c, &p, &q)))
+            }
         }
     }
 
@@ -551,6 +657,25 @@ impl Exec<'_> {
                 }
                 let v = Rc::new(v.clone());
                 (0..size).map(|k| Cell::Part(v.clone(), k as u8, size as u8)).collect()
+            }
+            (Type::Vector(t, _), Val::Agg(vs)) => {
+                if self.m.bits(&t)? % 8 != 0 {
+                    let mut bits = vec![];
+                    let mut bad = ff();
+                    for v in vs {
+                        let Val::Int(b, p) = v else { return Err("storing this vector".into()) };
+                        bits.push(b.bv());
+                        bad = or(&bad, p);
+                    }
+                    let all = bits.into_iter().reduce(|low, high| bv2(&high, &low, |h, l| h.concat(l))).ok_or("empty vector")?;
+                    let w = size as u32 * 8;
+                    return self.encode(&Type::Int(w), &Val::int(zext(&all, w)).add_poison(&bad));
+                }
+                let mut out = vec![];
+                for v in vs {
+                    out.extend(self.encode(&t, v)?);
+                }
+                out
             }
             (Type::Array(t, _), Val::Agg(vs)) => {
                 let stride = self.m.size_of(&t)? as usize;
@@ -578,7 +703,28 @@ impl Exec<'_> {
     }
 
     pub fn decode(&mut self, ty: &Type, cells: &[Cell], noundef: bool) -> Res<Val> {
+        if let Some(c) = cells.iter().find_map(|x| if let Cell::Either(c, ..) = x { Some(c.clone()) } else { None }) {
+            let pick = |first: bool| -> Vec<Cell> {
+                let one = |x: &Cell| match x {
+                    Cell::Either(d, a, b) if *d == c => if first { (**a).clone() } else { (**b).clone() },
+                    x => x.clone(),
+                };
+                cells.iter().map(one).collect()
+            };
+            let (a, b) = (self.decode(ty, &pick(true), noundef)?, self.decode(ty, &pick(false), noundef)?);
+            return Val::ite(&c, &a, &b);
+        }
         match self.m.resolve(ty).clone() {
+            Type::Vector(t, n) => {
+                let w = self.m.bits(&t)?;
+                if w % 8 != 0 {
+                    let Val::Int(b, p) = self.decode(&Type::Int(cells.len() as u32 * 8), cells, noundef)? else { return Err("loading this vector".into()) };
+                    let b = b.bv();
+                    let one = |k: u64| Val::int(bv1(&b, |b| b.extract(((k + 1) * w - 1) as u32, (k * w) as u32))).add_poison(&p);
+                    return Ok(Val::Agg((0..n).map(one).collect()));
+                }
+                cells.chunks((w / 8) as usize).map(|c| self.decode(&t, c, noundef)).collect::<Res<Vec<_>>>().map(Val::Agg)
+            }
             Type::Array(t, n) => {
                 let stride = self.m.size_of(&t)? as usize;
                 let size = self.m.store_size(&t)? as usize;
@@ -606,6 +752,7 @@ impl Exec<'_> {
                         (Type::Int(w) | Type::Float(w), Val::Int(b, _)) if whole && b.width() == *w => return Ok((**v).clone()),
                         (Type::Ptr, Val::Ptr(_)) if whole => return Ok((**v).clone()),
                         (Type::Int(64), Val::Ptr(p)) if whole => {
+                            self.reveal(p);
                             let a = self.ptr_to_int(p);
                             return Ok(Val::int(a).add_poison(&p.poison));
                         }
@@ -629,12 +776,7 @@ impl Exec<'_> {
                 let bits = bits.ok_or("empty access")?;
                 Ok(match t {
                     Type::Int(w) | Type::Float(w) => Val::int(trunc(&bits, w)).add_poison(&bad),
-                    _ => {
-                        if self.exposed && !is_num(&bits) {
-                            return Err("integer turned back into a pointer".into());
-                        }
-                        Val::ptr(Ptr::new(Base::Caller(None), bits)).add_poison(&bad)
-                    }
+                    _ => Val::ptr(self.int_to_ptr(&bits)?).add_poison(&bad),
                 })
             }
             t => Err(format!("loading type {t}")),

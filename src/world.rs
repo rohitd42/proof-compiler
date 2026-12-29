@@ -15,13 +15,15 @@ use z3::ast::{Ast, BV, Bool};
 const TEXT_PER_ITERATION: u64 = 4;
 
 impl Exec<'_> {
-    fn event(&mut self, st: &mut State, what: &str, args: &[&BV], guard: &Bool) {
+    pub fn event(&mut self, st: &mut State, what: &str, args: &[&BV], guard: &Bool) {
         let mut all: Vec<&dyn Ast> = vec![&st.history];
         all.extend(args.iter().map(|a| *a as &dyn Ast));
         let next = uf_bv(&format!("event {what}"), &all, 64);
         self.log.push(Event { cond: and(&st.path.cond(), guard), what: what.into(), args: args.iter().map(|a| (*a).clone()).collect() });
         st.history = ite(guard, &next, &st.history);
         self.effects = true;
+        let prints = matches!(what, "output" | "flush") || what.starts_with("number") || what.starts_with("print ");
+        self.outside |= !prints;
     }
 
     fn answer(&self, st: &State, w: u32) -> BV {
@@ -29,7 +31,7 @@ impl Exec<'_> {
     }
 
     /// The pointer to a C stream such as `stdout`.
-    fn stream(&mut self, name: &str, st: &mut State) -> Res<BV> {
+    pub fn stream(&mut self, name: &str, st: &mut State) -> Res<BV> {
         let global = self.m.globals.keys().find(|n| names::plain(n) == name).cloned();
         let Some(global) = global else {
             // Not mentioned in this module; it holds what it holds everywhere.
@@ -44,16 +46,23 @@ impl Exec<'_> {
         Ok(b.bv())
     }
 
-    fn put(&mut self, st: &mut State, stream: &BV, byte: &BV, guard: &Bool) {
+    pub fn put(&mut self, st: &mut State, stream: &BV, byte: &BV, guard: &Bool) {
         self.notes.insert("writing to a stream succeeds".into());
         self.event(st, "output", &[stream, byte], guard);
     }
 
     /// Calls `each` for every byte before the terminating zero.
-    fn text(&mut self, p: &Ptr, st: &mut State, mut each: impl FnMut(&mut Self, &mut State, &BV, &Bool)) -> Res<()> {
+    /// Stops early after `limit` bytes, if given; a negative one is no limit.
+    pub fn text(&mut self, p: &Ptr, limit: Option<&BV>, st: &mut State, mut each: impl FnMut(&mut Self, &mut State, &BV, &Bool)) -> Res<()> {
         let mut going = tt();
         let mut budget = u64::from(self.setup.unwind) * TEXT_PER_ITERATION;
         for k in 0..MAX_BYTES {
+            if let Some(n) = limit {
+                going = and(&going, &not(&eq(n, &u64c(k))));
+                if is_false(&going) {
+                    return Ok(());
+                }
+            }
             let cell = self.read_cells(st, &Self::at(p, k), 1, 1, &going)?;
             let (b, poison) = self.plain_byte(&cell[0])?;
             st.path.push(&implies(&going, &not(&poison)));
@@ -107,7 +116,7 @@ impl Exec<'_> {
                 let p = ptr(0)?;
                 let mut n = BV::from_u64(0, ret_width);
                 let mut k = 0;
-                self.text(&p, st, |_, _, _, going| {
+                self.text(&p, None, st, |_, _, _, going| {
                     k += 1;
                     n = ite(going, &BV::from_u64(k, ret_width), &n);
                 })?;
@@ -121,7 +130,7 @@ impl Exec<'_> {
             }
             "puts" | "fputs" => {
                 let to = if name == "puts" { self.stream("stdout", st)? } else { self.ptr_to_int(&*ptr(1)?) };
-                self.text(&*ptr(0)?, st, |x, st, b, going| x.put(st, &to, b, going))?;
+                self.text(&*ptr(0)?, None, st, |x, st, b, going| x.put(st, &to, b, going))?;
                 if name == "puts" {
                     self.put(st, &to, &newline, &tt());
                 }
@@ -227,7 +236,7 @@ impl Exec<'_> {
         most
     }
 
-    fn bytes(&mut self, from: &Ptr, n: &BV, st: &mut State) -> Res<Vec<(Bool, BV)>> {
+    pub fn bytes(&mut self, from: &Ptr, n: &BV, st: &mut State) -> Res<Vec<(Bool, BV)>> {
         let most = self.limit(from, n, st);
         let mut out = vec![];
         for k in 0..most {
@@ -238,99 +247,5 @@ impl Exec<'_> {
             out.push((guard, b));
         }
         Ok(out)
-    }
-
-    fn format(&mut self, to: &BV, format: &Ptr, args: &[Val], st: &mut State) -> Res<()> {
-        let mut text = vec![];
-        self.text(format, st, |_, _, b, _| text.push(b.as_u64().map(|b| b as u8)))?;
-        let text: Vec<u8> = text.into_iter().collect::<Option<_>>().ok_or("format string that is not constant")?;
-        let mut args = args.iter();
-        let mut i = 0;
-        while i < text.len() {
-            let c = text[i];
-            i += 1;
-            if c != b'%' || text.get(i) == Some(&b'%') {
-                i += usize::from(c == b'%');
-                self.put(st, to, &BV::from_u64(c.into(), 8), &tt());
-                continue;
-            }
-            let from = i;
-            while text.get(i).is_some_and(|c| !c.is_ascii_alphabetic() || b"hljzt".contains(c)) {
-                i += 1;
-            }
-            let spec = std::str::from_utf8(&text[from..(i + 1).min(text.len())]).map_err(|_| "format string")?;
-            i += 1;
-            if spec.contains('*') {
-                return Err(format!("format %{spec}"));
-            }
-            match (spec, args.next()) {
-                ("c", Some(Val::Int(b, p))) => {
-                    st.path.push(&not(p));
-                    self.put(st, to, &trunc(&b.bv(), 8), &tt());
-                }
-                ("s", Some(Val::Ptr(p))) => {
-                    let p = p.clone();
-                    self.text(&p, st, |x, st, b, going| x.put(st, to, b, going))?;
-                }
-                (_, Some(Val::Int(b, p))) if !spec.ends_with('n') => {
-                    st.path.push(&not(p));
-                    // The digits are not worked out, so the other side printing the
-                    // same digits in another way would look different.
-                    self.nondet_used = true;
-                    self.event(st, &format!("print %{spec}"), &[to, &b.bv()], &tt());
-                }
-                _ => return Err(format!("format %{spec}")),
-            }
-        }
-        Ok(())
-    }
-
-    /// A function neither side defines: whatever it does, it does the same for the
-    /// same arguments, memory and history.
-    pub fn external(&mut self, name: &str, pure: bool, call: &Call, args: &[Val], st: &mut State) -> Res<Option<Val>> {
-        let refuse = || Err(format!("call to external function {name}"));
-        if !self.setup.externals.contains(name) || name.starts_with("llvm.") {
-            return refuse();
-        }
-        let mut bits = vec![];
-        for a in args {
-            match a {
-                Val::Int(b, p) => {
-                    st.path.push(&not(p));
-                    bits.push(b.bv());
-                }
-                Val::Ptr(p) if p.targets.iter().all(|t| matches!(t.base, Base::Caller(_))) => {
-                    st.path.push(&not(&p.poison));
-                    bits.push(self.ptr_to_int(p));
-                }
-                _ => return Err(format!("passing local data to external function {name}")),
-            }
-        }
-        // It could change any variable it can name.
-        if !pure && self.m.globals.values().any(|g| !g.constant && !g.internal && !g.external) {
-            return Err(format!("external function {name} next to global variables"));
-        }
-        self.notes.insert(format!("{name} does the same when either side calls it"));
-        let mut all: Vec<&dyn Ast> = bits.iter().map(|b| b as &dyn Ast).collect();
-        let before = st.clone();
-        if !pure {
-            all.push(&before.caller);
-            all.push(&before.history);
-            st.history = uf_bv(&format!("event call {name}"), &all, 64);
-            st.caller = uf(&format!("memory after {name}"), &all, &bytes_sort()).as_array().unwrap();
-            if st.caller_poison.is_some() {
-                return Err(format!("external function {name} after storing an undefined value"));
-            }
-            let cond = before.path.cond();
-            self.log.push(Event { cond, what: format!("call {name}"), args: bits.clone() });
-            self.effects = true;
-        }
-        let result = |w| uf_bv(&format!("result of {name}"), &all, w);
-        Ok(match self.m.resolve(&call.ret) {
-            Type::Void => None,
-            Type::Int(w) | Type::Float(w) => Some(Val::int(result(*w))),
-            Type::Ptr => Some(Val::ptr(Ptr::new(Base::Caller(None), result(64)))),
-            t => return Err(format!("external function {name} returning {t}")),
-        })
     }
 }

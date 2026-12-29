@@ -43,17 +43,12 @@ the caller passed in is visible to the caller. Allocators are recognised by LLVM
 ## Globals
 
 Mutable globals are matched by name (ignoring case and mangling) and size, start with
-the same unknown contents, and must end equal. Atomics are treated as ordinary accesses
-on one thread, which is stated as an assumption.
+the same unknown contents, and must end equal. For atomics see
+[the later design](2026-12-28-wider-coverage-design.md).
 
 ## I/O
 
 The outside world is a history. Each external action extends it, and its result is a
 function of the history so far. Two runs are equal only if the histories are. Standard
 output is compared byte by byte, so `puts("hi")` equals three `putchar` calls. A history
-before a panic counts too. Functions that perform I/O are never run natively.
-
-## Non-goals
-
-Vectors, threads, volatile access, exception unwinding, and matching one language's
-formatted-printing library against another's.
+before a panic counts too.

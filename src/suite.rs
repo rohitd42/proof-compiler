@@ -3,7 +3,8 @@
 
 use crate::equiv::{Options, Proven, Report, Side, Verdict, check};
 use crate::exec::Known;
-use crate::ir::{Module, Op, Value};
+use crate::ir::{Module, Value};
+use crate::languages::Program;
 use std::collections::{BTreeMap, BTreeSet};
 
 const STACK_BYTES: usize = 256 << 20;
@@ -24,11 +25,8 @@ fn callees<'a>(m: &'a Module, name: &str) -> Vec<&'a str> {
     let blocks = m.function(name).into_iter().flat_map(|f| &f.blocks);
     blocks
         .flat_map(|b| &b.insts)
-        .filter_map(|i| match &i.op {
-            Op::Call(c) => match &c.callee {
-                Value::Global(n) => Some(n.as_str()),
-                _ => None,
-            },
+        .filter_map(|i| match &i.op.as_call()?.callee {
+            Value::Global(n) => Some(n.as_str()),
             _ => None,
         })
         .collect()
@@ -124,4 +122,39 @@ fn check_one(a: Side, b: Side, proven: &Proven, opts: &Options) -> Report {
         return r;
     }
     check(a, b, &Proven::default(), opts)
+}
+
+/// How a report names a call into code that is not there.
+const MISSING_BODY: &str = "call to external function";
+
+/// Checks pairs from two compiled programs, looking inside library functions
+/// only where a proof got stuck on one.
+pub fn check_programs(a: &Program, b: &Program, labels: [&str; 2], pairs: &[Pair], opts: &Options) -> Vec<Report> {
+    let (lib_a, lib_b) = (|| a.library(), || b.library());
+    let sides = |x, y| {
+        let a = Side { label: labels[0], module: x, function: "", library: Some(&lib_a) };
+        (a, Side { label: labels[1], module: y, function: "", library: Some(&lib_b) })
+    };
+    let (x, y) = sides(&a.module, &b.module);
+    let mut reports = check_all(x, y, pairs, opts);
+    let stuck: Vec<usize> = (0..pairs.len()).filter(|&i| matches!(&reports[i].verdict, Verdict::Unknown(why) if why.contains(MISSING_BODY))).collect();
+    if stuck.is_empty() {
+        return reports;
+    }
+    let (x, y) = std::thread::scope(|s| {
+        let x = s.spawn(|| a.whole());
+        let y = b.whole();
+        (x.join().unwrap(), y)
+    });
+    // This was only an attempt to do better, so failing at it is no error.
+    let (x, y) = (x.and_then(Result::ok), y.and_then(Result::ok));
+    if x.is_none() && y.is_none() {
+        return reports;
+    }
+    let some: Vec<Pair> = stuck.iter().map(|&i| pairs[i].clone()).collect();
+    let (x, y) = sides(x.as_ref().unwrap_or(&a.module), y.as_ref().unwrap_or(&b.module));
+    for (i, r) in stuck.into_iter().zip(check_all(x, y, &some, opts)) {
+        reports[i] = r;
+    }
+    reports
 }
